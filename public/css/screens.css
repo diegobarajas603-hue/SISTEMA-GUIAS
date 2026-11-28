@@ -2389,6 +2389,34 @@ tbody tr.clic:hover {
   margin-top: var(--space-12);
 }
 
+/* Reemplazos del SAD (solo estancadas, solo administradores): plegado para
+   no estorbar a quien solo quiere descargar el reporte */
+.rep-reemplazos[hidden] {
+  display: none;
+}
+
+.rep-reemplazos {
+  margin-top: var(--space-16);
+  padding-top: var(--space-12);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.rep-reemplazos summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.rep-reemplazos .nota {
+  margin: var(--space-8) 0;
+}
+
+.rep-reemplazos textarea {
+  width: 100%;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
 /* Excel y PDF juntos a la derecha; PDF es la accion principal */
 .reporte-descargas {
   display: flex;

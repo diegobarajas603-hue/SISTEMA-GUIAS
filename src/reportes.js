@@ -2,6 +2,7 @@ const path = require('path');
 const fs = require('fs');
 const PDFDocument = require('pdfkit');
 const { pool } = require('./db');
+const { reemplazosDe } = require('./reemplazos');
 const { PLAZAS, NOMBRES_PLAZA, otraPlaza, plazaDeEstatus } = require('./estatus');
 
 // ---------------------------------------------------------------------------
@@ -221,7 +222,29 @@ async function guiasEstancadas({ plaza, dias } = {}) {
   const guias = rows
     .map((r) => ({ ...r, plaza: plazaDeEstatus(r.estatus), dias: diasDesde(r.estatus_desde, ahora) }))
     .filter((g) => !p || g.plaza === p);
-  return { corte: new Date(ahora).toISOString(), dias: d, plaza: p, total: guias.length, porPlaza: contarPorPlaza(guias), guias };
+
+  // Con que guia se reemplazo cada una, segun el Consecutivo de facturas que
+  // se cargo en el panel, y como va esa guia nueva aqui (si ya se escaneo)
+  const reemplazo = await reemplazosDe(guias.map((g) => g.numero_guia));
+  const nuevas = [...new Set(reemplazo.values())];
+  const estatusNueva = new Map();
+  if (nuevas.length) {
+    const { rows: rn } = await pool.query(
+      'SELECT numero_guia, complemento, estatus FROM guias WHERE numero_guia = ANY($1::text[]) OR complemento = ANY($1::text[])',
+      [nuevas]
+    );
+    for (const r of rn) {
+      estatusNueva.set(r.numero_guia, r.estatus);
+      if (r.complemento) estatusNueva.set(r.complemento, r.estatus);
+    }
+  }
+  for (const g of guias) {
+    g.reemplazo = reemplazo.get(g.numero_guia) || null;
+    g.reemplazo_estatus = g.reemplazo ? estatusNueva.get(g.reemplazo) || null : null;
+  }
+  const reemplazadas = guias.filter((g) => g.reemplazo).length;
+
+  return { corte: new Date(ahora).toISOString(), dias: d, plaza: p, total: guias.length, reemplazadas, porPlaza: contarPorPlaza(guias), guias };
 }
 
 // ---------------------------------------------------------------------------
@@ -281,12 +304,12 @@ const COL_BODEGA = [
 // con cada guia, y por eso las filas son mas altas: hay que poder escribir.
 const COL_ESTANCADAS = [
   COL_NUM,
-  { titulo: 'GUIA', ancho: 88 },
-  { titulo: 'CLIENTE / DESTINATARIO', ancho: 128 },
+  { titulo: 'GUIA', ancho: 74 },
+  { titulo: 'CLIENTE / DESTINATARIO', ancho: 126 },
   { titulo: 'ESTATUS', ancho: 88 },
-  { titulo: 'SIN MOVER DESDE', ancho: 66 },
-  { titulo: 'DÍAS', ancho: 38 },
-  { titulo: 'REVISIÓN / NOTAS', ancho: ANCHO - 30 - 88 - 128 - 88 - 66 - 38 },
+  { titulo: 'SIN MOVER', ancho: 60 },
+  { titulo: 'DÍAS', ancho: 48 },
+  { titulo: 'REEMPLAZO', ancho: ANCHO - 30 - 74 - 126 - 88 - 60 - 48 },
 ];
 const ALTO_FILA = 19;
 const ALTO_FILA_ANOTAR = 28;
@@ -529,7 +552,7 @@ function generarPdfEstancadas(datos, generadoPor, stream) {
     alcance: plaza
       ? `Solo ${NOMBRES_PLAZA[plaza]} (en bodega, en reparto o en camino hacia alla)`
       : 'Monterrey y Ciudad de Mexico',
-    total: `Total estancadas: ${total}`,
+    total: `Total estancadas: ${total}${datos.reemplazadas ? `  (${datos.reemplazadas} reemplazada${datos.reemplazadas === 1 ? '' : 's'})` : ''}`,
     desglose: plaza ? null : totalesPorPlaza(porPlaza),
     vacio: `Ninguna guia${plaza ? ` de ${NOMBRES_PLAZA[plaza]}` : ''} lleva ${dias} dias o mas sin moverse.`,
     columnas: COL_ESTANCADAS,
@@ -541,10 +564,23 @@ function generarPdfEstancadas(datos, generadoPor, stream) {
       { texto: textoEstatus(f.estatus), chica: true },
       { texto: fmtFechaCorta.format(new Date(f.estatus_desde)), chica: true },
       { texto: textoDias(f.dias), negrita: true, color: AMBAR },
-      // En blanco a proposito: aqui se anota a mano lo que se encontro
-      { texto: '' },
+      celdaReemplazo(f),
     ],
   });
+}
+
+// La revision: si el Consecutivo de facturas dice que la guia se reemplazo,
+// sale la guia nueva y como va; si no (o fue una cancelada directa), queda en
+// blanco para anotar a mano lo que se encuentre.
+function celdaReemplazo(f) {
+  if (!f.reemplazo) return { texto: '' };
+  const como = f.reemplazo_estatus ? textoEstatus(f.reemplazo_estatus) : 'Sin escanear aquí';
+  return { texto: f.reemplazo, negrita: true, color: AZUL, sub: como };
+}
+
+function textoReemplazo(f) {
+  if (!f.reemplazo) return '';
+  return `Reemplazada por ${f.reemplazo} (${f.reemplazo_estatus ? textoEstatus(f.reemplazo_estatus) : 'sin escanear'})`;
 }
 
 function operadorCelda(operador) {
@@ -774,10 +810,10 @@ function csvBodega({ guias }) {
 
 function csvEstancadas({ guias }) {
   return aCsv(
-    ['Guia', 'Complemento', 'Numero anterior', 'Plaza', 'Estatus', 'Sin moverse desde (fecha)', 'Sin moverse desde (hora)', 'Dias', ...ENC_SAD, 'Revision'],
+    ['Guia', 'Complemento', 'Numero anterior', 'Plaza', 'Estatus', 'Sin moverse desde (fecha)', 'Sin moverse desde (hora)', 'Dias', ...ENC_SAD, 'Reemplazo / revision'],
     guias.map((f) => {
       const d = new Date(f.estatus_desde);
-      return [f.numero_guia, f.complemento, f.numero_anterior, f.plaza, textoEstatus(f.estatus), fmtFechaCsv.format(d), fmtHoraCsv.format(d), f.dias, ...datosSad(f), ''];
+      return [f.numero_guia, f.complemento, f.numero_anterior, f.plaza, textoEstatus(f.estatus), fmtFechaCsv.format(d), fmtHoraCsv.format(d), f.dias, ...datosSad(f), textoReemplazo(f)];
     })
   );
 }
