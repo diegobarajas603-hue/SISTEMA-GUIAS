@@ -1,5 +1,6 @@
 const { pool } = require('./db');
 const sad = require('./sad');
+const reemplazos = require('./reemplazos');
 const {
   PLAZAS,
   ACCIONES,
@@ -383,8 +384,9 @@ async function escanearGuia(numeroGuia, plaza, modo = 'bodega', usuario = null, 
   if (modo !== 'bodega') return escanearEntrega(numeroGuia, plaza, modo, usuario, idEscaneo);
 
   const destino = otraPlaza(plaza);
-  // Si se escanea el numero de complemento, se opera sobre la guia principal
-  const guia = await buscarGuia(numeroGuia);
+  // Si se escanea el numero de complemento, se opera sobre la guia principal;
+  // si es una etiqueta que el SAD reemplazo, sobre la guia nueva
+  const guia = await buscarGuiaOReemplazo(numeroGuia);
   if (guia) numeroGuia = guia.numero_guia;
 
   if (!guia) {
@@ -503,8 +505,9 @@ async function escanearGuia(numeroGuia, plaza, modo = 'bodega', usuario = null, 
 
 // Escaneos de entrega (a domicilio o en ocurre) en la plaza donde esta el paquete
 async function escanearEntrega(numeroGuia, plaza, modo, usuario = null, idEscaneo = null) {
-  // Si se escanea el numero de complemento, se opera sobre la guia principal
-  const guia = await buscarGuia(numeroGuia);
+  // Si se escanea el numero de complemento, se opera sobre la guia principal;
+  // si es una etiqueta que el SAD reemplazo, sobre la guia nueva
+  const guia = await buscarGuiaOReemplazo(numeroGuia);
   if (!guia) throw new Error('Guia no registrada; escaneala primero en modo bodega');
   numeroGuia = guia.numero_guia;
 
@@ -764,6 +767,145 @@ async function renumerarGuia(client, anterior, nuevo, complemento) {
   );
   await client.query('UPDATE eventos SET numero_guia = $1 WHERE numero_guia = $2', [nuevo, anterior]);
   await client.query('DELETE FROM guias WHERE numero_guia = $1', [anterior]);
+}
+
+// ---------- Reemplazos automaticos del SAD ----------
+//
+// Cuando el Consecutivo de facturas del SAD dice que la factura (guia) A se
+// sustituyo por B, aqui se hace solo lo mismo que un administrador hace al
+// cancelar A con su numero nuevo: la guia toma el numero B (alta de la nueva)
+// y A queda cancelada en la bitacora, conservando todo el historial y el
+// estatus en que iba el paquete. Responsable: "SAD".
+//
+// No se toca:
+//  - una guia ya entregada (su ciclo termino; si el SAD la refacturo despues,
+//    es un tema de cobranza, no de rastreo);
+//  - una guia cuyo numero nuevo ya existe aqui (alguien ya escaneo la
+//    etiqueta nueva): esas siguen en el reporte de estancadas con su
+//    reemplazo para que un administrador decida;
+//  - un reemplazo que cambia de serie (AN por BN), que no deberia pasar.
+const REEMPLAZOS_SAD_POR_CICLO = 100;
+const USUARIO_SAD = 'SAD';
+
+async function reemplazarPorSad(anterior, nueva) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query('SELECT * FROM guias WHERE numero_guia = $1 FOR UPDATE', [anterior]);
+    const guia = rows[0];
+    const sinCambio = async (motivo) => {
+      await client.query('ROLLBACK');
+      return { aplicado: false, anterior, nueva, motivo };
+    };
+    if (!guia) return await sinCambio('ya no existe');
+    if (guia.estatus.startsWith('ENTREGADO_')) return await sinCambio('ya entregada');
+    if (anterior.slice(0, 2) !== nueva.slice(0, 2)) return await sinCambio('cambia de serie');
+    const { rows: ocupada } = await client.query(
+      'SELECT numero_guia FROM guias WHERE numero_guia = $1 OR complemento = $1',
+      [nueva]
+    );
+    if (ocupada.length) return await sinCambio(`${nueva} ya esta registrada`);
+
+    // El complemento (cobro adicional) sigue siendo del mismo paquete: se
+    // conserva para que su etiqueta siga encontrando la guia
+    await renumerarGuia(client, anterior, nueva, guia.complemento || null);
+    const motivo = `El SAD sustituyo la factura ${anterior} por ${nueva} (Consecutivo de facturas, facturas remplazadas)`;
+    await registrarEvento(
+      nueva,
+      ACCIONES.CAMBIO_NUMERO,
+      guia.estatus,
+      guia.destino,
+      `Se cancelo la guia ${anterior} y se reemplazo por la nueva guia ${nueva} segun el SAD; el historial se conserva. Motivo: ${motivo}`,
+      client,
+      USUARIO_SAD
+    );
+    await registrarBitacora(client, {
+      tipo: 'CANCELACION',
+      numeroGuia: anterior,
+      numeroNuevo: nueva,
+      motivo,
+      usuario: USUARIO_SAD,
+      estatus: guia.estatus,
+      complemento: guia.complemento,
+    });
+    await client.query('COMMIT');
+    return { aplicado: true, anterior, nueva };
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// Aplica los reemplazos guardados (tabla reemplazos) a las guias que siguen
+// activas aqui con el numero anterior. Lo llama la sincronizacion con el SAD.
+async function aplicarReemplazosSad() {
+  const { rows } = await pool.query(
+    `SELECT r.anterior FROM reemplazos r
+       JOIN guias g ON g.numero_guia = r.anterior
+      WHERE g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
+        AND NOT EXISTS (SELECT 1 FROM guias x WHERE x.numero_guia = r.nueva OR x.complemento = r.nueva)
+      ORDER BY r.anterior
+      LIMIT $1`,
+    [REEMPLAZOS_SAD_POR_CICLO]
+  );
+  if (!rows.length) return { aplicados: [], omitidos: [] };
+  // Si A -> B -> C, la guia A pasa directo a C
+  const finales = await reemplazos.reemplazosDe(rows.map((r) => r.anterior));
+  const aplicados = [];
+  const omitidos = [];
+  for (const { anterior } of rows) {
+    const nueva = finales.get(anterior);
+    if (!nueva) continue;
+    try {
+      const r = await conCandado(anterior, () => reemplazarPorSad(anterior, nueva));
+      (r.aplicado ? aplicados : omitidos).push(r);
+    } catch (e) {
+      // Una guia que falla no frena a las demas
+      omitidos.push({ aplicado: false, anterior, nueva, motivo: e.message });
+    }
+  }
+  if (aplicados.length) {
+    console.log(`[sad] Reemplazadas segun el SAD: ${aplicados.map((r) => `${r.anterior} -> ${r.nueva}`).join(', ')}`);
+  }
+  return { aplicados, omitidos };
+}
+
+// Una etiqueta vieja que se escanea despues de que el SAD la reemplazo debe
+// caer en la guia nueva, no volver a crear la cancelada. Y al reves: si se
+// escanea la etiqueta nueva antes de que la sincronizacion aplique el
+// reemplazo, se aplica en ese momento en vez de crear una guia duplicada.
+//
+// buscarGuiaReemplazada solo busca (rastreo del cliente, WhatsApp);
+// buscarGuiaOReemplazo es la del escaneo y puede aplicar el reemplazo.
+async function buscarGuiaReemplazada(numero) {
+  const guia = await buscarGuia(numero);
+  if (guia) return guia;
+  const final = (await reemplazos.reemplazosDe([numero]).catch(() => new Map())).get(numero);
+  return final ? buscarGuia(final) : undefined;
+}
+
+async function buscarGuiaOReemplazo(numero) {
+  const guia = await buscarGuiaReemplazada(numero);
+  if (guia) return guia;
+  try {
+    const { rows } = await pool.query(
+      `SELECT r.anterior FROM reemplazos r JOIN guias g ON g.numero_guia = r.anterior
+        WHERE r.nueva = $1 AND g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
+        ORDER BY r.anterior LIMIT 1`,
+      [numero]
+    );
+    if (rows[0]) {
+      const r = await reemplazarPorSad(rows[0].anterior, numero);
+      if (r.aplicado) console.log(`[sad] Reemplazada al escanear la etiqueta nueva: ${r.anterior} -> ${r.nueva}`);
+      return buscarGuia(numero);
+    }
+  } catch (e) {
+    // El escaneo nunca se frena por esto: sigue como guia no registrada
+    console.warn(`[sad] No se pudo revisar el reemplazo de ${numero}:`, e.message);
+  }
+  return undefined;
 }
 
 // Migracion idempotente al arrancar: las guias que se registraron con el
@@ -1220,6 +1362,7 @@ async function resumen() {
 }
 
 module.exports = {
+  aplicarReemplazosSad,
   listarDetenidas,
   escanearGuia: (numeroGuia, plaza, modo, usuario, opciones = {}) =>
     conCandado(numeroGuia, async () => {
@@ -1249,6 +1392,7 @@ module.exports = {
   borrarTodas,
   obtenerGuia,
   buscarGuia,
+  buscarGuiaReemplazada,
   obtenerHistorial,
   listarGuias,
   listarEstancadas,

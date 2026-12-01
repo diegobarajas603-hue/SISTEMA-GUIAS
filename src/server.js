@@ -572,8 +572,9 @@ app.get('/api/publico/guias/:numeroGuia', seguro(async (req, res) => {
   if (!/^[A-Z0-9-]{3,40}$/.test(numeroGuia)) {
     return res.status(400).json({ error: 'Numero de guia invalido' });
   }
-  // Busca tambien por el numero de complemento: ambos numeros rastrean la guia
-  const guia = await guias.buscarGuia(numeroGuia);
+  // Busca tambien por el numero de complemento: ambos numeros rastrean la
+  // guia. Un numero que el SAD reemplazo lleva a la guia nueva.
+  const guia = await guias.buscarGuiaReemplazada(numeroGuia);
   if (!guia) {
     // Aun sin escanear, si ya se facturo en el SAD el cliente ve que su envio
     // fue documentado
@@ -655,8 +656,8 @@ app.post('/webhook/whatsapp', async (req, res) => {
       return;
     }
 
-    // Busca tambien por el numero de complemento
-    const guia = await guias.buscarGuia(numeroGuia);
+    // Busca tambien por el numero de complemento y por el que reemplazo el SAD
+    const guia = await guias.buscarGuiaReemplazada(numeroGuia);
     if (!guia) {
       const factura = await sad.facturaDe(numeroGuia).catch(() => null);
       if (factura && !factura.cancelada && !factura.historica && factura.desde_inicio) {

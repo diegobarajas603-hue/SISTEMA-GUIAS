@@ -701,24 +701,37 @@ async function sincronizar({ forzar = false } = {}) {
     // Antes del transito automatico, para que tome los cambios de las viejas
     const revision = await revisarPendientesViejas();
     const canceladas = await marcarCanceladas();
-    // Despues de las canceladas: una factura cancelada nunca sale en transito
-    const enTransito = await marcarEnTransito();
-    const detalles = await completarDetalles();
-    // Al final: el detalle tambien puede revelar una cancelacion
-    const eliminadas = await eliminarCreadasPorSadCanceladas();
-    // Los reemplazos solo alimentan el reporte de estancadas: si su pantalla
-    // falla, se anota y el resto del ciclo cuenta como bueno
+    // Reemplazos (Consecutivo de facturas): se leen y se aplican a las guias
+    // ANTES del transito automatico, para que la guia nueva no se cree aparte
+    // mientras la anterior sigue activa, y antes de eliminar las creadas por
+    // el SAD con factura cancelada, para que una guia reemplazada pase a su
+    // numero nuevo en vez de borrarse. Si algo de esto falla se anota y el
+    // resto del ciclo sigue.
     let reemplazosLeidos = null;
     let reemplazosError = null;
+    let reemplazadas = 0;
     try {
       reemplazosLeidos = await leerReemplazos();
     } catch (e) {
       reemplazosError = e.message;
       console.warn('[sad] No se pudieron leer los reemplazos del Consecutivo de facturas:', e.message);
     }
+    try {
+      // Con lo que ya hay guardado, aunque la lectura de hoy haya fallado.
+      // require aqui: guias.js tambien requiere este modulo
+      reemplazadas = (await require('./guias').aplicarReemplazosSad()).aplicados.length;
+    } catch (e) {
+      reemplazosError = reemplazosError || e.message;
+      console.warn('[sad] No se pudieron aplicar los reemplazos a las guias:', e.message);
+    }
+    // Despues de las canceladas: una factura cancelada nunca sale en transito
+    const enTransito = await marcarEnTransito();
+    const detalles = await completarDetalles();
+    // Al final: el detalle tambien puede revelar una cancelacion
+    const eliminadas = await eliminarCreadasPorSadCanceladas();
     const resumen = {
       embarques: filas.length, nuevas, canceladas, enTransito, detalles, eliminadas,
-      reemplazos: reemplazosLeidos, reemplazosError,
+      reemplazos: reemplazosLeidos, reemplazadas, reemplazosError,
       viejasRevisadas: revision.revisadas, viejasCambiaron: revision.cambiaron, ms: Date.now() - inicio,
     };
     estado.ultimoExito = new Date().toISOString();
@@ -727,7 +740,8 @@ async function sincronizar({ forzar = false } = {}) {
     console.log(
       `[sad] ${filas.length} embarques leidos, ${nuevas} nuevos, ${canceladas} cancelados, ` +
         `${enTransito} puestos en transito, ${eliminadas} eliminadas por cancelacion, ${detalles} detalles, ` +
-        `${reemplazosLeidos ? `${reemplazosLeidos.leidos} reemplazos (${reemplazosLeidos.nuevos} nuevos)` : 'reemplazos sin leer'}, ${resumen.ms} ms`
+        `${reemplazosLeidos ? `${reemplazosLeidos.leidos} reemplazos (${reemplazosLeidos.nuevos} nuevos)` : 'reemplazos sin leer'}, ` +
+        `${reemplazadas} guias reemplazadas, ${resumen.ms} ms`
     );
     return resumen;
   } catch (e) {
