@@ -26,7 +26,7 @@ async function consulta(sql, p = []) {
   if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s)) return { rows: [] };
   if (s.startsWith('SELECT r.anterior FROM reemplazos r JOIN guias g ON g.numero_guia = r.anterior WHERE g.estatus NOT IN')) {
     const rows = [...db.reemplazos].filter(([a, n]) => db.guias.has(a) && !db.guias.get(a).estatus.startsWith('ENTREGADO_') &&
-      !porNumeroOComp(n).length).map(([anterior]) => ({ anterior })).sort((x, y) => x.anterior.localeCompare(y.anterior));
+      db.guias.get(a).complemento !== n).map(([anterior]) => ({ anterior })).sort((x, y) => x.anterior.localeCompare(y.anterior));
     return { rows: rows.slice(0, p[0]) };
   }
   if (s.startsWith('SELECT r.anterior FROM reemplazos r JOIN guias g ON g.numero_guia = r.anterior WHERE r.nueva = $1')) {
@@ -69,6 +69,13 @@ async function consulta(sql, p = []) {
     db.guias.set(nuevo, { ...g, numero_guia: nuevo, actualizado_en: ahora, numero_anterior: anterior, complemento });
     return { rows: [] };
   }
+  if (s === 'SELECT COUNT(*)::int AS n FROM eventos WHERE numero_guia = $1') {
+    return { rows: [{ n: db.eventos.filter((e) => e.numero_guia === p[0]).length }] };
+  }
+  if (s === 'DELETE FROM eventos WHERE numero_guia = $1') {
+    db.eventos = db.eventos.filter((e) => e.numero_guia !== p[0]);
+    return { rows: [] };
+  }
   if (s === 'UPDATE eventos SET numero_guia = $1 WHERE numero_guia = $2') {
     for (const e of db.eventos) if (e.numero_guia === p[1]) e.numero_guia = p[0];
     return { rows: [] };
@@ -79,7 +86,7 @@ async function consulta(sql, p = []) {
     return { rows: [] };
   }
   if (s.startsWith('INSERT INTO bitacora')) {
-    db.bitacora.push({ tipo: p[0], numero_guia: p[1], numero_nuevo: p[2], motivo: p[3], usuario: p[4], estatus: p[5], complemento: p[6] });
+    db.bitacora.push({ tipo: p[0], numero_guia: p[1], numero_nuevo: p[2], motivo: p[3], usuario: p[4], estatus: p[5], complemento: p[6], eventos: p[7] });
     return { rows: [] };
   }
   throw new Error('consulta inesperada: ' + s);
@@ -118,18 +125,17 @@ test('sigue la cadena A -> B -> C y deja la guia en C', async () => {
   assert.deepStrictEqual([...db.guias.keys()], ['AN819600']);
 });
 
-test('no toca entregadas, ni si el numero nuevo ya existe, ni cambios de serie', async () => {
+test('no toca entregadas, ni si la nueva es su complemento, ni cambios de serie', async () => {
   reiniciar();
   guia('AN1', 'ENTREGADO_CDMX');
-  guia('AN2', 'EN_BODEGA_CDMX');
-  guia('AN3', 'EN_BODEGA_CDMX');
+  guia('AN2', 'EN_BODEGA_CDMX', { complemento: 'AN3' });
   guia('BN4', 'EN_BODEGA_MTY');
   db.reemplazos.set('AN1', 'AN11');
-  db.reemplazos.set('AN2', 'AN3'); // la nueva ya esta registrada aparte
+  db.reemplazos.set('AN2', 'AN3'); // la nueva es su propio complemento
   db.reemplazos.set('BN4', 'AN44'); // cambio de serie
   const r = await guias.aplicarReemplazosSad();
   assert.strictEqual(r.aplicados.length, 0);
-  assert.deepStrictEqual([...db.guias.keys()].sort(), ['AN1', 'AN2', 'AN3', 'BN4']);
+  assert.deepStrictEqual([...db.guias.keys()].sort(), ['AN1', 'AN2', 'BN4']);
   assert.strictEqual(db.bitacora.length, 0);
 });
 
@@ -198,4 +204,37 @@ test('la etiqueta vieja encuentra la guia por su numero anterior aunque no haya 
   reiniciar();
   guia('AN819480', 'EN_BODEGA_CDMX', { numero_anterior: 'AN819441' });
   assert.strictEqual((await guias.buscarGuiaReemplazada('AN819441')).numero_guia, 'AN819480');
+});
+
+test('si la guia nueva ya estaba registrada aparte, elimina la anterior (AN819480 / AN819484)', async () => {
+  reiniciar();
+  // Produccion despues de #30: AN819441 quedo como AN819480 y AN819484 ya
+  // se habia escaneado como su propia guia
+  guia('AN819480', 'EN_BODEGA_CDMX', { numero_anterior: 'AN819441' });
+  db.eventos.push({ numero_guia: 'AN819480', accion: 'LLEGADA', usuario: 'operador' });
+  guia('AN819484', 'EN_RUTA_ENTREGA_CDMX');
+  db.bitacora.push({ tipo: 'CANCELACION', numero_guia: 'AN819441', numero_nuevo: 'AN819480', usuario: 'SAD' });
+  db.reemplazos.set('AN819441', 'AN819484');
+  const r = await guias.aplicarReemplazosSad();
+  assert.deepStrictEqual(r.aplicados.map((x) => [x.anterior, x.nueva, x.eliminada]), [['AN819480', 'AN819484', true]]);
+  assert.deepStrictEqual([...db.guias.keys()], ['AN819484']);
+  assert.strictEqual(db.guias.get('AN819484').estatus, 'EN_RUTA_ENTREGA_CDMX');
+  assert.ok(!db.eventos.some((e) => e.numero_guia === 'AN819480'));
+  const b = db.bitacora[1];
+  assert.deepStrictEqual([b.tipo, b.numero_guia, b.numero_nuevo, b.usuario, b.eventos], ['ELIMINACION', 'AN819480', 'AN819484', 'SAD', 2]);
+  assert.match(b.motivo, /sustituye a AN819441 es AN819484/);
+  assert.strictEqual((await guias.aplicarReemplazosSad()).aplicados.length, 0);
+});
+
+test('reemplazo directo con la nueva ya registrada: elimina la anterior', async () => {
+  reiniciar();
+  guia('AN819440', 'EN_BODEGA_CDMX');
+  guia('AN819481', 'EN_TRANSITO_A_CDMX');
+  db.reemplazos.set('AN819440', 'AN819481');
+  const r = await guias.aplicarReemplazosSad();
+  assert.strictEqual(r.aplicados[0].eliminada, true);
+  assert.deepStrictEqual([...db.guias.keys()], ['AN819481']);
+  assert.strictEqual(db.bitacora[0].tipo, 'ELIMINACION');
+  // La etiqueta vieja ahora lleva a la guia que quedo
+  assert.strictEqual((await guias.buscarGuiaReemplazada('AN819440')).numero_guia, 'AN819481');
 });
