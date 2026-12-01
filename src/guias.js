@@ -787,7 +787,9 @@ async function renumerarGuia(client, anterior, nuevo, complemento) {
 const REEMPLAZOS_SAD_POR_CICLO = 100;
 const USUARIO_SAD = 'SAD';
 
-async function reemplazarPorSad(anterior, nueva) {
+// original: en una correccion, la guia que el SAD reemplazo al principio (la
+// guia ya tiene un numero que el propio SAD dio y despues cancelo)
+async function reemplazarPorSad(anterior, nueva, { original = null } = {}) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -809,7 +811,12 @@ async function reemplazarPorSad(anterior, nueva) {
     // El complemento (cobro adicional) sigue siendo del mismo paquete: se
     // conserva para que su etiqueta siga encontrando la guia
     await renumerarGuia(client, anterior, nueva, guia.complemento || null);
-    const motivo = `El SAD sustituyo la factura ${anterior} por ${nueva} (Consecutivo de facturas, facturas remplazadas)`;
+    const motivo = original
+      ? `Correccion: ${anterior} esta cancelada en el SAD; la factura vigente que sustituye a ${original} es ${nueva} (Consecutivo de facturas)`
+      : `El SAD sustituyo la factura ${anterior} por ${nueva} (Consecutivo de facturas, facturas remplazadas)`;
+    // La guia anterior que vale para el negocio es la original, no el numero
+    // intermedio que el SAD cancelo
+    if (original) await client.query('UPDATE guias SET numero_anterior = $1 WHERE numero_guia = $2', [original, nueva]);
     await registrarEvento(
       nueva,
       ACCIONES.CAMBIO_NUMERO,
@@ -850,16 +857,33 @@ async function aplicarReemplazosSad() {
       LIMIT $1`,
     [REEMPLAZOS_SAD_POR_CICLO]
   );
-  if (!rows.length) return { aplicados: [], omitidos: [] };
+  // Correcciones: guias que el SAD ya paso a un numero nuevo y cuyo
+  // reemplazo vigente resulto ser otro (A -> B, B se cancelo, A -> C)
+  const { rows: corregir } = await pool.query(
+    `SELECT g.numero_guia AS actual, b.numero_guia AS original
+       FROM guias g
+       JOIN bitacora b ON b.tipo = 'CANCELACION' AND b.usuario = $2 AND b.numero_nuevo = g.numero_guia
+       JOIN reemplazos r ON r.anterior = b.numero_guia
+      WHERE r.nueva <> g.numero_guia AND g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
+      ORDER BY g.numero_guia
+      LIMIT $1`,
+    [REEMPLAZOS_SAD_POR_CICLO, USUARIO_SAD]
+  );
+  if (!rows.length && !corregir.length) return { aplicados: [], omitidos: [] };
   // Si A -> B -> C, la guia A pasa directo a C
-  const finales = await reemplazos.reemplazosDe(rows.map((r) => r.anterior));
+  const finales = await reemplazos.reemplazosDe([...rows.map((r) => r.anterior), ...corregir.map((c) => c.original)]);
+  const trabajos = rows.map(({ anterior }) => ({ anterior, nueva: finales.get(anterior) }));
+  for (const c of corregir) {
+    const nueva = finales.get(c.original);
+    // En una cadena A -> B -> C la guia ya quedo en C: no hay nada que corregir
+    if (nueva && nueva !== c.actual) trabajos.push({ anterior: c.actual, nueva, original: c.original });
+  }
   const aplicados = [];
   const omitidos = [];
-  for (const { anterior } of rows) {
-    const nueva = finales.get(anterior);
+  for (const { anterior, nueva, original } of trabajos) {
     if (!nueva) continue;
     try {
-      const r = await conCandado(anterior, () => reemplazarPorSad(anterior, nueva));
+      const r = await conCandado(anterior, () => reemplazarPorSad(anterior, nueva, { original }));
       (r.aplicado ? aplicados : omitidos).push(r);
     } catch (e) {
       // Una guia que falla no frena a las demas
@@ -883,7 +907,14 @@ async function buscarGuiaReemplazada(numero) {
   const guia = await buscarGuia(numero);
   if (guia) return guia;
   const final = (await reemplazos.reemplazosDe([numero]).catch(() => new Map())).get(numero);
-  return final ? buscarGuia(final) : undefined;
+  const g = final ? await buscarGuia(final) : undefined;
+  if (g) return g;
+  // La guia que se renumero desde este numero (cancelacion manual o del SAD)
+  const { rows } = await pool.query(
+    'SELECT * FROM guias WHERE numero_anterior = $1 ORDER BY actualizado_en DESC LIMIT 1',
+    [numero]
+  );
+  return rows[0];
 }
 
 async function buscarGuiaOReemplazo(numero) {

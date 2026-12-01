@@ -37,6 +37,26 @@ async function consulta(sql, p = []) {
   if (s.startsWith('SELECT anterior, nueva FROM reemplazos WHERE anterior = ANY')) {
     return { rows: p[0].filter((a) => db.reemplazos.has(a)).map((a) => ({ anterior: a, nueva: db.reemplazos.get(a) })) };
   }
+  if (s.startsWith('SELECT g.numero_guia AS actual, b.numero_guia AS original FROM guias g JOIN bitacora b')) {
+    const rows = [];
+    for (const g of db.guias.values()) {
+      if (g.estatus.startsWith('ENTREGADO_')) continue;
+      for (const b of db.bitacora) {
+        if (b.tipo === 'CANCELACION' && b.usuario === p[1] && b.numero_nuevo === g.numero_guia &&
+            db.reemplazos.has(b.numero_guia) && db.reemplazos.get(b.numero_guia) !== g.numero_guia) {
+          rows.push({ actual: g.numero_guia, original: b.numero_guia });
+        }
+      }
+    }
+    return { rows: rows.slice(0, p[0]) };
+  }
+  if (s === 'UPDATE guias SET numero_anterior = $1 WHERE numero_guia = $2') {
+    db.guias.get(p[1]).numero_anterior = p[0];
+    return { rows: [] };
+  }
+  if (s === 'SELECT * FROM guias WHERE numero_anterior = $1 ORDER BY actualizado_en DESC LIMIT 1') {
+    return { rows: [...db.guias.values()].filter((g) => g.numero_anterior === p[0]).slice(0, 1) };
+  }
   if (s === 'SELECT * FROM guias WHERE numero_guia = $1 FOR UPDATE') {
     return { rows: db.guias.has(p[0]) ? [{ ...db.guias.get(p[0]) }] : [] };
   }
@@ -144,4 +164,38 @@ test('el rastreo con el numero viejo encuentra la guia nueva sin modificar nada'
   assert.strictEqual(await guias.buscarGuiaReemplazada('AN819484'), undefined);
   assert.ok(db.guias.has('AN819441'));
   assert.strictEqual(db.bitacora.length, 0);
+});
+
+test('corrige una guia que el SAD paso a un numero que despues se cancelo (AN819441)', async () => {
+  reiniciar();
+  // Lo que quedo en produccion: AN819441 se paso a AN819480 (cancelada en el SAD)
+  guia('AN819480', 'EN_BODEGA_CDMX', { numero_anterior: 'AN819441' });
+  db.bitacora.push({ tipo: 'CANCELACION', numero_guia: 'AN819441', numero_nuevo: 'AN819480', usuario: 'SAD' });
+  // Con la fila vigente ganando, el reemplazo guardado ahora es AN819484
+  db.reemplazos.set('AN819441', 'AN819484');
+  const r = await guias.aplicarReemplazosSad();
+  assert.deepStrictEqual(r.aplicados.map((x) => [x.anterior, x.nueva]), [['AN819480', 'AN819484']]);
+  const g = db.guias.get('AN819484');
+  assert.strictEqual(g.estatus, 'EN_BODEGA_CDMX');
+  assert.strictEqual(g.numero_anterior, 'AN819441');
+  assert.ok(!db.guias.has('AN819480'));
+  assert.match(db.bitacora[1].motivo, /Correccion: AN819480 esta cancelada/);
+  // Ya corregida, no se vuelve a tocar
+  assert.strictEqual((await guias.aplicarReemplazosSad()).aplicados.length, 0);
+});
+
+test('una cadena ya aplicada (A paso directo a C) no se toma como correccion', async () => {
+  reiniciar();
+  guia('AN819313', 'EN_TRANSITO_A_CDMX');
+  db.reemplazos.set('AN819313', 'AN819477');
+  db.reemplazos.set('AN819477', 'AN819600');
+  await guias.aplicarReemplazosSad();
+  assert.strictEqual((await guias.aplicarReemplazosSad()).aplicados.length, 0);
+  assert.deepStrictEqual([...db.guias.keys()], ['AN819600']);
+});
+
+test('la etiqueta vieja encuentra la guia por su numero anterior aunque no haya reemplazo guardado', async () => {
+  reiniciar();
+  guia('AN819480', 'EN_BODEGA_CDMX', { numero_anterior: 'AN819441' });
+  assert.strictEqual((await guias.buscarGuiaReemplazada('AN819441')).numero_guia, 'AN819480');
 });

@@ -54,3 +54,20 @@ test('lo pegado en el panel da las mismas parejas que el SAD', () => {
   const { pares } = leerConsecutivo(pegado);
   assert.deepStrictEqual(pares.map((p) => [p.anterior, p.nueva]), [['BN1022696', 'BN1022849'], ['BN1022750', 'BN1022848']]);
 });
+
+test('si una guia sale con dos reemplazos, gana la fila vigente (AN819441 -> AN819484, no AN819480)', () => {
+  const filas = [
+    { folio: 'AN819484', remplazo: 'AN819441', cancelada: false, fecha: '30-11-2026' },
+    { folio: 'AN819441', remplazo: 'AN819480', cancelada: true, fecha: '27-11-2026' },
+  ];
+  for (const orden of [filas, [...filas].reverse()]) {
+    const { pares } = paresDeFilas(orden);
+    assert.deepStrictEqual(pares.map((p) => [p.anterior, p.nueva]), [['AN819441', 'AN819484']]);
+  }
+  // Entre dos filas canceladas, la mas reciente
+  const { pares } = paresDeFilas([
+    { folio: 'AN1', remplazo: 'AN2', cancelada: true, fecha: '01-11-2026' },
+    { folio: 'AN1', remplazo: 'AN3', cancelada: true, fecha: '05-11-2026' },
+  ]);
+  assert.strictEqual(pares[0].nueva, 'AN3');
+});
