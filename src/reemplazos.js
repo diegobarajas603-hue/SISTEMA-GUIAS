@@ -162,8 +162,22 @@ async function reemplazosDe(numeros) {
   return finales;
 }
 
+// Para el detalle de una guia: por cual se reemplazo (la final de la cadena)
+// y a cuales reemplaza ella. Sirve tambien cuando la guia nunca se escaneo
+// aqui (la nueva casi nunca existe todavia en guias).
+async function relacionDe(numero) {
+  const n = String(numero || '').trim().toUpperCase();
+  if (!n) return { reemplazadaPor: null, reemplazaA: [] };
+  const [finales, { rows }] = await Promise.all([
+    reemplazosDe([n]),
+    pool.query('SELECT anterior FROM reemplazos WHERE nueva = $1 ORDER BY anterior', [n]),
+  ]);
+  return { reemplazadaPor: finales.get(n) || null, reemplazaA: rows.map((r) => r.anterior) };
+}
+
 module.exports = {
   initReemplazos,
+  relacionDe,
   paresDeFilas,
   leerConsecutivo,
   guardarReemplazos,
