@@ -508,6 +508,24 @@
               <button class="btn btn--primary" id="btnRepPdf" type="button">Descargar PDF</button>
             </div>
             <div class="msg-form" id="msgReporte"></div>
+
+            <!-- Solo estancadas y solo administradores. Los reemplazos se leen
+                 solos del SAD en cada sincronizacion; pegar la tabla del
+                 Consecutivo de facturas queda solo como respaldo -->
+            <details class="rep-reemplazos" id="repReemplazos" hidden>
+              <summary>Reemplazos del SAD <span class="nota" id="repReemResumen"></span></summary>
+              <p class="nota">Los reemplazos ya se leen solos del SAD cada pocos minutos
+                (<b>Ventas &raquo; Reportes &raquo; Consecutivo de facturas</b> con <b>Facturas remplazadas: Si</b>):
+                las guias reemplazadas salen en el reporte con su guia nueva; las canceladas directas no dan nada.</p>
+              <p class="nota">Solo como respaldo, si el SAD no se pudo leer o falta una fecha vieja: en esa pantalla
+                selecciona la tabla (de la primera fecha al total), copiala y pegala aqui.</p>
+              <textarea class="input input--area" id="repReemTexto" rows="5"
+                placeholder="28-11-2026	BN1022849	BN1022696	5414-COMERCIALIZADOR..."></textarea>
+              <div class="reporte-descargas">
+                <button class="btn btn--secondary" id="btnRepReem" type="button">Cargar reemplazos</button>
+              </div>
+              <div class="msg-form" id="msgReemplazos"></div>
+            </details>
           </div>
         </div>
 
@@ -2971,15 +2989,19 @@
       preguntaPlaza: '¿De que plaza?',
       prep: 'de',
       fechas: null,
-      explica: 'Todas las guias que llevan 2 dias o mas sin cambiar de estatus (las mismas del aviso ambar de la barra), con su estatus y desde cuando no se mueven. El PDF trae una columna en blanco para anotar a mano que paso con cada una: si se cancelo, si se le hizo complemento, etc.',
+      explica: 'Todas las guias que llevan 2 dias o mas sin cambiar de estatus (las mismas del aviso ambar de la barra), con su estatus y desde cuando no se mueven. Si se reemplazaron en el SAD (Consecutivo de facturas), sale su guia nueva; las demas quedan con la columna en blanco para anotar a mano que paso.',
       lista: (r) => r.guias,
       vacio: ['No hay guias estancadas', 'Todas las guias se han movido en los ultimos 2 dias.'],
       cuenta: (n) => `${n} estancada${n === 1 ? '' : 's'}`,
-      columnas: [['#', 'rep-num'], ['Guia'], ['Plaza', 'rep-movil-oculta', 'plaza'], ['Cliente / destinatario', 'rep-movil-oculta'], ['Estatus'], ['Sin moverse desde', 'rep-movil-oculta'], ['Dias']],
+      extra: (r) => (r.reemplazadas ? ` · ${r.reemplazadas} reemplazada${r.reemplazadas === 1 ? '' : 's'}` : ''),
+      columnas: [['#', 'rep-num'], ['Guia'], ['Plaza', 'rep-movil-oculta', 'plaza'], ['Cliente / destinatario', 'rep-movil-oculta'], ['Estatus'], ['Sin moverse desde', 'rep-movil-oculta'], ['Dias'], ['Reemplazo']],
       fila: (g, i, conPlaza) => [
         `<span class="mono t-tertiary">${i + 1}</span>`, celdaGuia(g), conPlaza ? g.plaza : null, celdaClienteRep(g), badge(g.estatus),
         `<span class="mono t-tertiary">${esc(fmtFecha(g.estatus_desde))}</span>`,
         `<span class="rep-dias rep-dias--atencion">${textoDias(g.dias)}</span>`,
+        g.reemplazo
+          ? `<span class="mono t-primary">${esc(g.reemplazo)}</span><br><span class="nota">${g.reemplazo_estatus ? esc(ETIQUETAS[g.reemplazo_estatus] || g.reemplazo_estatus) : 'sin escanear aqui'}</span>`
+          : '',
       ],
     },
     salidas: {
@@ -3035,6 +3057,9 @@
       $('repChips').innerHTML = e.cfg.chips.map(([t], i) => `<button class="chip" type="button" data-i="${i}" aria-pressed="false">${t}</button>`).join('');
       pintarChips();
     }
+    const verReemplazos = e.listo && e.tipo === 'estancadas' && !!usuarioActual && usuarioActual.roles.includes('admin');
+    $('repReemplazos').hidden = !verReemplazos;
+    if (verReemplazos) pintarResumenReemplazos();
     $('repExplica').hidden = !e.listo;
     if (e.listo) $('repExplica').textContent = e.cfg.explica;
     $('repDescargas').hidden = $('repPrevia').hidden = !e.listo;
@@ -3195,6 +3220,40 @@
       btn.textContent = textoOriginal;
     }
   }
+
+  // ---------- Reemplazos del Consecutivo de facturas ----------
+  async function pintarResumenReemplazos() {
+    try {
+      const r = await api('/api/reemplazos');
+      $('repReemResumen').textContent = r.total
+        ? `· ${r.total} guardado${r.total === 1 ? '' : 's'}, ultimo nuevo ${fmtRelativo(r.ultima_carga)}`
+        : '· todavia no se carga ninguno';
+    } catch { $('repReemResumen').textContent = ''; }
+  }
+
+  $('btnRepReem').addEventListener('click', async () => {
+    const texto = $('repReemTexto').value;
+    if (!texto.trim()) { msgForm('msgReemplazos', 'Pega primero la tabla del Consecutivo de facturas.', 'err'); return; }
+    const btn = $('btnRepReem');
+    btn.disabled = true;
+    msgForm('msgReemplazos', '', '');
+    try {
+      const r = await api('/api/reemplazos', { method: 'POST', body: JSON.stringify({ texto }) });
+      const partes = [`${r.leidos} reemplazo${r.leidos === 1 ? '' : 's'} leido${r.leidos === 1 ? '' : 's'}`];
+      if (r.nuevos) partes.push(`${r.nuevos} nuevo${r.nuevos === 1 ? '' : 's'}`);
+      if (r.cambiados) partes.push(`${r.cambiados} actualizado${r.cambiados === 1 ? '' : 's'}`);
+      if (r.yaEstaban) partes.push(`${r.yaEstaban} ya estaba${r.yaEstaban === 1 ? '' : 'n'}`);
+      if (r.canceladasDirectas) partes.push(`${r.canceladasDirectas} cancelada${r.canceladasDirectas === 1 ? '' : 's'} directa${r.canceladasDirectas === 1 ? '' : 's'} ignorada${r.canceladasDirectas === 1 ? '' : 's'}`);
+      msgForm('msgReemplazos', partes.join(' · ') + '.', 'ok');
+      $('repReemTexto').value = '';
+      pintarResumenReemplazos();
+      cargarPrevia();
+    } catch (err) {
+      msgForm('msgReemplazos', err.message, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   $('btnRepPdf').addEventListener('click', () => descargarReporte('pdf', $('btnRepPdf')));
   $('btnRepCsv').addEventListener('click', () => descargarReporte('csv', $('btnRepCsv')));

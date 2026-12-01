@@ -6,6 +6,7 @@ const guias = require('./guias');
 const reportes = require('./reportes');
 const auth = require('./auth');
 const sad = require('./sad');
+const reemplazos = require('./reemplazos');
 const { mensajeEstatus, documentada } = require('./estatus');
 const { extraerNumeroGuia, enviarMensaje } = require('./whatsapp');
 
@@ -467,6 +468,22 @@ const REPORTES = {
   },
 };
 
+// Reemplazos del "Consecutivo de facturas" del SAD: se pega la tabla en el
+// panel y se guardan las parejas guia anterior -> guia nueva. El reporte de
+// estancadas las usa para decir con que guia se reemplazo cada una. Cargar es
+// solo para administradores: unos datos mal pegados se verian en el reporte.
+app.get('/api/reemplazos', requireAuth, seguro(async (req, res) => {
+  res.json(await reemplazos.resumenReemplazos());
+}));
+
+app.post('/api/reemplazos', requireAuth, requireAdmin, async (req, res) => {
+  try {
+    res.json(await reemplazos.cargarConsecutivo(req.body && req.body.texto, req.usuario.usuario));
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
 app.get('/api/reportes/:tipo(salidas|entregadas|bodega|estancadas).:formato(json|pdf|csv)?', requireAuth, async (req, res) => {
   const r = REPORTES[req.params.tipo];
   const formato = req.params.formato || 'json';
@@ -662,6 +679,7 @@ const PORT = process.env.PORT || 3000;
 init()
   .then(() => auth.initAuth())
   .then(() => sad.initSad())
+  .then(() => reemplazos.initReemplazos())
   .then(() => guias.marcarRevertidosHistoricos())
   .then(() => guias.marcarDuplicadosHistoricos())
   .then(() => guias.migrarComplementos())

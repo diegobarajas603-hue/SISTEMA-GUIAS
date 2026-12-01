@@ -12,6 +12,8 @@
 //    factura esta cancelada.
 //  - El cliente ve "Tu envio fue documentado" desde que se factura.
 //  - Cliente, destinatario, telefono y si va a ocurre o a domicilio.
+//  - Que guia reemplazo a cual (Consecutivo de facturas, solo remplazadas),
+//    para el reporte de estancadas.
 //
 // Solo LEE el SAD: nunca crea, modifica ni cancela nada alla. El SAD no tiene
 // API, asi que se inicia sesion como lo haria una persona y se leen sus
@@ -27,6 +29,7 @@
 //   SAD_ZONA_UTC               desfase horario del SAD (-06:00, Monterrey).
 
 const { pool } = require('./db');
+const reemplazos = require('./reemplazos');
 
 const BASE = (process.env.SAD_URL || 'https://srvr1disa.ddns.net/customer/tauro/sad').replace(/\/+$/, '');
 const USUARIO = process.env.SAD_USUARIO || '';
@@ -353,6 +356,35 @@ function leerVenta(html) {
   };
 }
 
+// Reporte "Consecutivo de facturas" con "Facturas Remplazadas: Si". Cada fila
+// es un <div class="scrollitem item"> con dos celdas reports_folio (Folio y
+// Remplazo); las canceladas llevan ademas la clase itemDISABLED y el cliente
+// termina en "(OPERACION CANCELADA)". Al final de cada pagina viene una fila
+// "Total" con "." en lugar de folios, que se ignora sola.
+function leerConsecutivoSad(html) {
+  const filas = [];
+  const bloques = String(html || '').split(/<div class="scrollitem item\b/).slice(1);
+  for (const b of bloques) {
+    const clase = /^[^"]*/.exec(b)[0];
+    const folios = [];
+    const re = /<div class="reports_folio"[^>]*>([\s\S]*?)<\/div>/g;
+    let m;
+    while ((m = re.exec(b))) folios.push(texto(m[1]).toUpperCase());
+    const [folio, remplazo] = folios.map((f) => (FOLIO_GUIA.test(f) ? f : null));
+    if (!folio && !remplazo) continue;
+    const cliente = /<div class="reports_client"[^>]*>([\s\S]*?)<\/div>/.exec(b);
+    const fecha = /<span class="date">\s*([\d-]+)\s*<\/span>/.exec(b);
+    filas.push({
+      folio,
+      remplazo,
+      cancelada: /\bitemDISABLED\b/.test(clase) || /cancelad/i.test(cliente ? texto(cliente[1]) : ''),
+      fecha: fecha ? fecha[1] : null,
+    });
+  }
+  const total = /class="pagination_UStyle"[\s\S]*?<span class="total">\s*(\d+)\s*<\/span>/.exec(html || '');
+  return { filas, paginas: total ? Number(total[1]) : null };
+}
+
 // ---------- Sincronizacion ----------
 
 // Fecha (AAAA-MM-DD) de hace `dias` dias en la hora del SAD, no en UTC: a
@@ -431,6 +463,32 @@ async function marcarCanceladas() {
     [folios, ahora]
   );
   return rowCount;
+}
+
+// Reemplazos de guias: lee el Consecutivo de facturas (solo las remplazadas)
+// de los ultimos DIAS dias y guarda las parejas anterior -> nueva en la tabla
+// reemplazos, con la misma regla que lo pegado en el panel. Una sustitucion
+// sale dos veces (la factura nueva y la cancelada); basta con que una caiga
+// dentro de la ventana, y la nueva siempre tiene la fecha mas reciente.
+async function leerReemplazos() {
+  const params = new URLSearchParams({
+    isReplace: '1',
+    'date[from]': hoyMenos(DIAS),
+    'date[until]': hoyMenos(0),
+    submit_: 'buscar',
+    regs_display: '50',
+  });
+  const filas = [];
+  for (let p = 0; p < MAX_PAGINAS; p++) {
+    params.set('regs_offset', String(p));
+    const { filas: pag, paginas } = leerConsecutivoSad(await pagina(`/sale/reports/invoice-sales/?${params}`));
+    filas.push(...pag);
+    if (!pag.length || paginas == null || p + 1 >= paginas) break;
+  }
+  const { pares } = reemplazos.paresDeFilas(filas);
+  if (!pares.length) return { leidos: 0, nuevos: 0, cambiados: 0 };
+  const { nuevos, cambiados } = await reemplazos.guardarReemplazos(pares, 'SAD');
+  return { leidos: pares.length, nuevos, cambiados };
 }
 
 // Las pendientes (sin guia aqui) que ya salieron de la ventana de lectura
@@ -640,8 +698,19 @@ async function sincronizar({ forzar = false } = {}) {
     const detalles = await completarDetalles();
     // Al final: el detalle tambien puede revelar una cancelacion
     const eliminadas = await eliminarCreadasPorSadCanceladas();
+    // Los reemplazos solo alimentan el reporte de estancadas: si su pantalla
+    // falla, se anota y el resto del ciclo cuenta como bueno
+    let reemplazosLeidos = null;
+    let reemplazosError = null;
+    try {
+      reemplazosLeidos = await leerReemplazos();
+    } catch (e) {
+      reemplazosError = e.message;
+      console.warn('[sad] No se pudieron leer los reemplazos del Consecutivo de facturas:', e.message);
+    }
     const resumen = {
       embarques: filas.length, nuevas, canceladas, enTransito, detalles, eliminadas,
+      reemplazos: reemplazosLeidos, reemplazosError,
       viejasRevisadas: revision.revisadas, viejasCambiaron: revision.cambiaron, ms: Date.now() - inicio,
     };
     estado.ultimoExito = new Date().toISOString();
@@ -649,7 +718,8 @@ async function sincronizar({ forzar = false } = {}) {
     estado.ultimoResumen = resumen;
     console.log(
       `[sad] ${filas.length} embarques leidos, ${nuevas} nuevos, ${canceladas} cancelados, ` +
-        `${enTransito} puestos en transito, ${eliminadas} eliminadas por cancelacion, ${detalles} detalles, ${resumen.ms} ms`
+        `${enTransito} puestos en transito, ${eliminadas} eliminadas por cancelacion, ${detalles} detalles, ` +
+        `${reemplazosLeidos ? `${reemplazosLeidos.leidos} reemplazos (${reemplazosLeidos.nuevos} nuevos)` : 'reemplazos sin leer'}, ${resumen.ms} ms`
     );
     return resumen;
   } catch (e) {
@@ -864,4 +934,5 @@ module.exports = {
   leerCanceladas,
   leerVenta,
   leerEmbarque,
+  leerConsecutivoSad,
 };
