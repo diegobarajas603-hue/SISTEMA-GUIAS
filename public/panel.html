@@ -509,13 +509,16 @@
             </div>
             <div class="msg-form" id="msgReporte"></div>
 
-            <!-- Solo estancadas y solo administradores: los reemplazos del
-                 Consecutivo de facturas del SAD, pegados tal cual -->
+            <!-- Solo estancadas y solo administradores. Los reemplazos se leen
+                 solos del SAD en cada sincronizacion; pegar la tabla del
+                 Consecutivo de facturas queda solo como respaldo -->
             <details class="rep-reemplazos" id="repReemplazos" hidden>
-              <summary>Cargar reemplazos del SAD <span class="nota" id="repReemResumen"></span></summary>
-              <p class="nota">En el SAD abre <b>Ventas &raquo; Reportes &raquo; Consecutivo de facturas</b> con
-                <b>Facturas remplazadas: Si</b>, selecciona la tabla (de la primera fecha al total), copiala y pegala aqui.
-                Las guias reemplazadas van a salir en el reporte con su guia nueva; las canceladas directas no dan nada.</p>
+              <summary>Reemplazos del SAD <span class="nota" id="repReemResumen"></span></summary>
+              <p class="nota">Los reemplazos ya se leen solos del SAD cada pocos minutos
+                (<b>Ventas &raquo; Reportes &raquo; Consecutivo de facturas</b> con <b>Facturas remplazadas: Si</b>):
+                las guias reemplazadas salen en el reporte con su guia nueva; las canceladas directas no dan nada.</p>
+              <p class="nota">Solo como respaldo, si el SAD no se pudo leer o falta una fecha vieja: en esa pantalla
+                selecciona la tabla (de la primera fecha al total), copiala y pegala aqui.</p>
               <textarea class="input input--area" id="repReemTexto" rows="5"
                 placeholder="28-11-2026	BN1022849	BN1022696	5414-COMERCIALIZADOR..."></textarea>
               <div class="reporte-descargas">
@@ -3223,7 +3226,7 @@
     try {
       const r = await api('/api/reemplazos');
       $('repReemResumen').textContent = r.total
-        ? `· ${r.total} guardado${r.total === 1 ? '' : 's'}, ultima carga ${fmtRelativo(r.ultima_carga)}`
+        ? `· ${r.total} guardado${r.total === 1 ? '' : 's'}, ultimo nuevo ${fmtRelativo(r.ultima_carga)}`
         : '· todavia no se carga ninguno';
     } catch { $('repReemResumen').textContent = ''; }
   }

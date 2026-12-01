@@ -7,8 +7,9 @@
 // "esta guia se reemplazo por BN...". Las canceladas directas (sin factura que
 // las reemplace) no dan nada, a proposito.
 //
-// La tabla se llena pegando en el panel lo que se copia de esa pantalla del
-// SAD (o de su Excel). Copiar una tabla del navegador da una linea por fila,
+// La tabla se llena sola: src/sad.js lee ese reporte en cada ciclo y guarda
+// las parejas con cargado_por = 'SAD'. Como respaldo, tambien se puede pegar
+// en el panel lo que se copia de esa pantalla del SAD (o de su Excel). Copiar una tabla del navegador da una linea por fila,
 // con las celdas separadas por tabuladores, pero una celda con salto de linea
 // (el cliente con "(OPERACION CANCELADA)" debajo) parte la fila en dos. Por eso
 // cada fila empieza en la linea que trae la fecha y junta las siguientes.
@@ -53,24 +54,24 @@ function filasDe(texto) {
   return filas;
 }
 
-// Lee lo pegado y regresa las parejas y lo que se ignoro
-function leerConsecutivo(texto) {
+// Junta las filas ya separadas ({ folio, remplazo, cancelada, fecha }) en
+// parejas anterior -> nueva. La usan lo pegado en el panel y la lectura
+// automatica del SAD (src/sad.js), para que la regla viva en un solo lugar.
+function paresDeFilas(filas) {
   const pares = new Map(); // anterior -> { nueva, fecha }
   let canceladasDirectas = 0;
   let sinReemplazo = 0;
-  for (const fila of filasDe(texto)) {
-    const guias = (fila.match(GUIA) || []).map((g) => g.toUpperCase());
-    if (!guias.length) continue;
-    const cancelada = CANCELADA.test(fila);
-    if (guias.length < 2 || guias[0] === guias[1]) {
-      if (cancelada) canceladasDirectas++;
+  for (const f of filas) {
+    const folio = String(f.folio || '').toUpperCase();
+    const remplazo = String(f.remplazo || '').toUpperCase();
+    if (!folio && !remplazo) continue;
+    if (!folio || !remplazo || folio === remplazo) {
+      if (f.cancelada) canceladasDirectas++;
       else sinReemplazo++;
       continue;
     }
-    const [folio, remplazo] = guias;
-    const fecha = (INICIO_FILA.exec(fila) || [''])[0].trim() || null;
-    const [anterior, nueva] = cancelada ? [folio, remplazo] : [remplazo, folio];
-    pares.set(anterior, { nueva, fecha });
+    const [anterior, nueva] = f.cancelada ? [folio, remplazo] : [remplazo, folio];
+    pares.set(anterior, { nueva, fecha: f.fecha || null });
   }
   return {
     pares: [...pares].map(([anterior, p]) => ({ anterior, ...p })),
@@ -79,18 +80,28 @@ function leerConsecutivo(texto) {
   };
 }
 
-async function cargarConsecutivo(texto, usuario) {
-  const leido = leerConsecutivo(texto);
-  if (!leido.pares.length) {
-    throw new Error(
-      'No se encontro ningun reemplazo en lo que pegaste. Copia la tabla del Consecutivo de facturas ' +
-        '(con "Facturas remplazadas: Si"), desde la fecha hasta el total.'
-    );
+// Lee lo pegado y regresa las parejas y lo que se ignoro
+function leerConsecutivo(texto) {
+  const filas = [];
+  for (const fila of filasDe(texto)) {
+    const guias = (fila.match(GUIA) || []).map((g) => g.toUpperCase());
+    if (!guias.length) continue;
+    filas.push({
+      folio: guias[0],
+      remplazo: guias[1] || null,
+      cancelada: CANCELADA.test(fila),
+      fecha: (INICIO_FILA.exec(fila) || [''])[0].trim() || null,
+    });
   }
+  return paresDeFilas(filas);
+}
+
+// Guarda las parejas; una que ya estaba igual no se toca
+async function guardarReemplazos(pares, usuario) {
   const ahora = new Date();
   let nuevos = 0;
   let cambiados = 0;
-  for (const p of leido.pares) {
+  for (const p of pares) {
     const { rows } = await pool.query(
       `INSERT INTO reemplazos (anterior, nueva, fecha, cargado_en, cargado_por)
        VALUES ($1, $2, $3, $4, $5)
@@ -102,6 +113,18 @@ async function cargarConsecutivo(texto, usuario) {
     );
     if (rows[0]) rows[0].insertado ? nuevos++ : cambiados++;
   }
+  return { nuevos, cambiados };
+}
+
+async function cargarConsecutivo(texto, usuario) {
+  const leido = leerConsecutivo(texto);
+  if (!leido.pares.length) {
+    throw new Error(
+      'No se encontro ningun reemplazo en lo que pegaste. Copia la tabla del Consecutivo de facturas ' +
+        '(con "Facturas remplazadas: Si"), desde la fecha hasta el total.'
+    );
+  }
+  const { nuevos, cambiados } = await guardarReemplazos(leido.pares, usuario);
   return {
     leidos: leido.pares.length,
     nuevos,
@@ -139,4 +162,12 @@ async function reemplazosDe(numeros) {
   return finales;
 }
 
-module.exports = { initReemplazos, leerConsecutivo, cargarConsecutivo, resumenReemplazos, reemplazosDe };
+module.exports = {
+  initReemplazos,
+  paresDeFilas,
+  leerConsecutivo,
+  guardarReemplazos,
+  cargarConsecutivo,
+  resumenReemplazos,
+  reemplazosDe,
+};
