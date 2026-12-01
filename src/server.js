@@ -514,7 +514,18 @@ app.get('/api/guias/:numeroGuia', requireAuth, seguro(async (req, res) => {
   const numeroGuia = req.params.numeroGuia.trim().toUpperCase();
   // Busca tambien por el numero de complemento
   const guia = await guias.buscarGuia(numeroGuia);
-  if (!guia) return res.status(404).json({ error: 'Guia no encontrada' });
+  // Reemplazos segun el Consecutivo de facturas del SAD. Si falla la consulta
+  // el detalle sale igual, solo sin ese dato.
+  const relacion = (n) => reemplazos.relacionDe(n).catch(() => null);
+  if (!guia) {
+    // Una guia nueva que reemplazo a otra casi nunca se ha escaneado todavia:
+    // se dice a cual reemplaza en vez de solo "no encontrada"
+    return res.status(404).json({
+      error: 'Guia no encontrada',
+      reemplazo: await relacion(numeroGuia),
+      sad: await sad.facturaDe(numeroGuia).catch(() => null),
+    });
+  }
   const historial = sinUsuario(await guias.obtenerHistorial(guia.numero_guia), req.usuario);
   const factura = await sad.facturaDe(guia.numero_guia).catch(() => null);
   const facturaComplemento = guia.complemento ? await sad.facturaDe(guia.complemento).catch(() => null) : null;
@@ -524,6 +535,7 @@ app.get('/api/guias/:numeroGuia', requireAuth, seguro(async (req, res) => {
     historial,
     sad: factura,
     sadComplemento: facturaComplemento,
+    reemplazo: await relacion(guia.numero_guia),
   });
 }));
 

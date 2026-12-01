@@ -225,7 +225,9 @@ async function guiasEstancadas({ plaza, dias } = {}) {
 
   // Con que guia se reemplazo cada una, segun el Consecutivo de facturas que
   // se cargo en el panel, y como va esa guia nueva aqui (si ya se escaneo)
-  const reemplazo = await reemplazosDe(guias.map((g) => g.numero_guia));
+  // Por numero principal y por complemento: la factura reemplazada puede ser
+  // cualquiera de los dos
+  const reemplazo = await reemplazosDe(guias.flatMap((g) => [g.numero_guia, g.complemento].filter(Boolean)));
   const nuevas = [...new Set(reemplazo.values())];
   const estatusNueva = new Map();
   if (nuevas.length) {
@@ -239,7 +241,7 @@ async function guiasEstancadas({ plaza, dias } = {}) {
     }
   }
   for (const g of guias) {
-    g.reemplazo = reemplazo.get(g.numero_guia) || null;
+    g.reemplazo = reemplazo.get(g.numero_guia) || (g.complemento && reemplazo.get(g.complemento)) || null;
     g.reemplazo_estatus = g.reemplazo ? estatusNueva.get(g.reemplazo) || null : null;
   }
   const reemplazadas = guias.filter((g) => g.reemplazo).length;

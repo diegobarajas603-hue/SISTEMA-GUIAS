@@ -26,6 +26,8 @@
 //   SAD_URL                    raiz del SAD (por omision la de Tauro).
 //   SAD_INTERVALO_MIN          minutos entre lecturas (5 por omision).
 //   SAD_DIAS                   dias hacia atras que se revisan (2 por omision).
+//   SAD_DIAS_REEMPLAZOS        dias hacia atras del Consecutivo de facturas
+//                              (reemplazos de guias; 60 por omision).
 //   SAD_ZONA_UTC               desfase horario del SAD (-06:00, Monterrey).
 
 const { pool } = require('./db');
@@ -39,6 +41,11 @@ const DIAS = Math.min(Math.max(Number(process.env.SAD_DIAS) || 2, 1), 15);
 // Dias hacia atras de la carga historica (una sola vez): completa cliente,
 // destinatario y tipo de entrega de las guias que ya existian
 const DIAS_HISTORIAL = Math.min(Math.max(Number(process.env.SAD_DIAS_HISTORIAL) || 30, 3), 120);
+// Dias hacia atras del Consecutivo de facturas (reemplazos). Mas que SAD_DIAS:
+// las guias estancadas son viejas por definicion y su reemplazo suele ser de
+// hace semanas. El reporte es chico (unas 50 filas al mes) y cabe en una
+// sola pagina de 250, asi que leerlo completo en cada ciclo cuesta poco.
+const DIAS_REEMPLAZOS = Math.min(Math.max(Number(process.env.SAD_DIAS_REEMPLAZOS) || 60, DIAS), 180);
 const ZONA = /^[+-]\d{2}:\d{2}$/.test(process.env.SAD_ZONA_UTC || '') ? process.env.SAD_ZONA_UTC : '-06:00';
 
 // Topes para no cargar al SAD: paginas de embarques por ciclo y facturas de
@@ -466,17 +473,18 @@ async function marcarCanceladas() {
 }
 
 // Reemplazos de guias: lee el Consecutivo de facturas (solo las remplazadas)
-// de los ultimos DIAS dias y guarda las parejas anterior -> nueva en la tabla
-// reemplazos, con la misma regla que lo pegado en el panel. Una sustitucion
-// sale dos veces (la factura nueva y la cancelada); basta con que una caiga
-// dentro de la ventana, y la nueva siempre tiene la fecha mas reciente.
+// de los ultimos DIAS_REEMPLAZOS dias y guarda las parejas anterior -> nueva
+// en la tabla reemplazos, con la misma regla que lo pegado en el panel. Una
+// sustitucion sale dos veces (la factura nueva y la cancelada); basta con que
+// una caiga dentro de la ventana, y la nueva siempre tiene la fecha mas
+// reciente.
 async function leerReemplazos() {
   const params = new URLSearchParams({
     isReplace: '1',
-    'date[from]': hoyMenos(DIAS),
+    'date[from]': hoyMenos(DIAS_REEMPLAZOS),
     'date[until]': hoyMenos(0),
     submit_: 'buscar',
-    regs_display: '50',
+    regs_display: '250',
   });
   const filas = [];
   for (let p = 0; p < MAX_PAGINAS; p++) {
