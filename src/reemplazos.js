@@ -57,8 +57,24 @@ function filasDe(texto) {
 // Junta las filas ya separadas ({ folio, remplazo, cancelada, fecha }) en
 // parejas anterior -> nueva. La usan lo pegado en el panel y la lectura
 // automatica del SAD (src/sad.js), para que la regla viva en un solo lugar.
+//
+// Una guia puede salir con dos reemplazos distintos: A se sustituyo por B, B
+// se cancelo y A se volvio a sustituir por C. El SAD deja la fila cancelada
+// de A apuntando a B (ya cancelada) y la fila vigente de C diciendo que
+// sustituye a A. Manda la fila vigente; entre filas del mismo tipo, la de
+// fecha mas reciente.
+function fechaOrdenable(f) {
+  const m = /^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/.exec(String(f || '').trim());
+  return m ? `${m[3].padStart(4, '20')}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : '';
+}
+
+function ganaSobre(nuevo, actual) {
+  if (nuevo.vigente !== actual.vigente) return nuevo.vigente;
+  return fechaOrdenable(nuevo.fecha) > fechaOrdenable(actual.fecha);
+}
+
 function paresDeFilas(filas) {
-  const pares = new Map(); // anterior -> { nueva, fecha }
+  const pares = new Map(); // anterior -> { nueva, fecha, vigente }
   let canceladasDirectas = 0;
   let sinReemplazo = 0;
   for (const f of filas) {
@@ -71,10 +87,12 @@ function paresDeFilas(filas) {
       continue;
     }
     const [anterior, nueva] = f.cancelada ? [folio, remplazo] : [remplazo, folio];
-    pares.set(anterior, { nueva, fecha: f.fecha || null });
+    const candidato = { nueva, fecha: f.fecha || null, vigente: !f.cancelada };
+    const actual = pares.get(anterior);
+    if (!actual || ganaSobre(candidato, actual)) pares.set(anterior, candidato);
   }
   return {
-    pares: [...pares].map(([anterior, p]) => ({ anterior, ...p })),
+    pares: [...pares].map(([anterior, { nueva, fecha }]) => ({ anterior, nueva, fecha })),
     canceladasDirectas,
     sinReemplazo,
   };
