@@ -781,10 +781,12 @@ async function renumerarGuia(client, anterior, nuevo, complemento) {
 // la anterior se elimina (constancia ELIMINACION en la bitacora, responsable
 // "SAD", con cuantos escaneos tenia).
 //
-// No se toca:
-//  - una guia ya entregada (su ciclo termino; si el SAD la refacturo despues,
-//    es un tema de cobranza, no de rastreo);
-//  - un reemplazo que cambia de serie (AN por BN), que no deberia pasar.
+// Tambien aplica a guias ya entregadas: el paquete se entrego con la etiqueta
+// vieja pero la factura que vale es la nueva, y el cliente rastrea con esa.
+// La guia pasa al numero nuevo conservando el estatus de entregada.
+//
+// No se toca un reemplazo que cambia de serie (AN por BN), que no deberia
+// pasar.
 const REEMPLAZOS_SAD_POR_CICLO = 100;
 const USUARIO_SAD = 'SAD';
 
@@ -801,7 +803,6 @@ async function reemplazarPorSad(anterior, nueva, { original = null } = {}) {
       return { aplicado: false, anterior, nueva, motivo };
     };
     if (!guia) return await sinCambio('ya no existe');
-    if (guia.estatus.startsWith('ENTREGADO_')) return await sinCambio('ya entregada');
     if (anterior.slice(0, 2) !== nueva.slice(0, 2)) return await sinCambio('cambia de serie');
     const { rows: ocupada } = await client.query(
       'SELECT numero_guia FROM guias WHERE numero_guia = $1 OR complemento = $1',
@@ -872,14 +873,14 @@ async function reemplazarPorSad(anterior, nueva, { original = null } = {}) {
 }
 
 // Aplica los reemplazos guardados (tabla reemplazos) a las guias que siguen
-// activas aqui con el numero anterior. Lo llama la sincronizacion con el SAD.
+// aqui con el numero anterior (entregadas incluidas). Lo llama la
+// sincronizacion con el SAD.
 async function aplicarReemplazosSad() {
   const { rows } = await pool.query(
     `SELECT r.anterior FROM reemplazos r
        JOIN guias g ON g.numero_guia = r.anterior
-      WHERE g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
-        -- La guia que ya tiene la nueva como complemento no tiene nada que mover
-        AND g.complemento IS DISTINCT FROM r.nueva
+      -- La guia que ya tiene la nueva como complemento no tiene nada que mover
+      WHERE g.complemento IS DISTINCT FROM r.nueva
       ORDER BY r.anterior
       LIMIT $1`,
     [REEMPLAZOS_SAD_POR_CICLO]
@@ -891,7 +892,7 @@ async function aplicarReemplazosSad() {
        FROM guias g
        JOIN bitacora b ON b.tipo = 'CANCELACION' AND b.usuario = $2 AND b.numero_nuevo = g.numero_guia
        JOIN reemplazos r ON r.anterior = b.numero_guia
-      WHERE r.nueva <> g.numero_guia AND g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
+      WHERE r.nueva <> g.numero_guia
       ORDER BY g.numero_guia
       LIMIT $1`,
     [REEMPLAZOS_SAD_POR_CICLO, USUARIO_SAD]
@@ -955,7 +956,7 @@ async function buscarGuiaOReemplazo(numero) {
   try {
     const { rows } = await pool.query(
       `SELECT r.anterior FROM reemplazos r JOIN guias g ON g.numero_guia = r.anterior
-        WHERE r.nueva = $1 AND g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
+        WHERE r.nueva = $1
         ORDER BY r.anterior LIMIT 1`,
       [numero]
     );

@@ -24,13 +24,12 @@ const porNumeroOComp = (n) => [...db.guias.values()].filter((g) => g.numero_guia
 async function consulta(sql, p = []) {
   const s = sql.replace(/\s+/g, ' ').trim();
   if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(s)) return { rows: [] };
-  if (s.startsWith('SELECT r.anterior FROM reemplazos r JOIN guias g ON g.numero_guia = r.anterior WHERE g.estatus NOT IN')) {
-    const rows = [...db.reemplazos].filter(([a, n]) => db.guias.has(a) && !db.guias.get(a).estatus.startsWith('ENTREGADO_') &&
-      db.guias.get(a).complemento !== n).map(([anterior]) => ({ anterior })).sort((x, y) => x.anterior.localeCompare(y.anterior));
+  if (s.startsWith('SELECT r.anterior FROM reemplazos r JOIN guias g ON g.numero_guia = r.anterior -- La guia que ya tiene la nueva como complemento')) {
+    const rows = [...db.reemplazos].filter(([a, n]) => db.guias.has(a) && db.guias.get(a).complemento !== n).map(([anterior]) => ({ anterior })).sort((x, y) => x.anterior.localeCompare(y.anterior));
     return { rows: rows.slice(0, p[0]) };
   }
   if (s.startsWith('SELECT r.anterior FROM reemplazos r JOIN guias g ON g.numero_guia = r.anterior WHERE r.nueva = $1')) {
-    const rows = [...db.reemplazos].filter(([a, n]) => n === p[0] && db.guias.has(a) && !db.guias.get(a).estatus.startsWith('ENTREGADO_'))
+    const rows = [...db.reemplazos].filter(([a, n]) => n === p[0] && db.guias.has(a))
       .map(([anterior]) => ({ anterior }));
     return { rows: rows.slice(0, 1) };
   }
@@ -40,7 +39,6 @@ async function consulta(sql, p = []) {
   if (s.startsWith('SELECT g.numero_guia AS actual, b.numero_guia AS original FROM guias g JOIN bitacora b')) {
     const rows = [];
     for (const g of db.guias.values()) {
-      if (g.estatus.startsWith('ENTREGADO_')) continue;
       for (const b of db.bitacora) {
         if (b.tipo === 'CANCELACION' && b.usuario === p[1] && b.numero_nuevo === g.numero_guia &&
             db.reemplazos.has(b.numero_guia) && db.reemplazos.get(b.numero_guia) !== g.numero_guia) {
@@ -125,17 +123,15 @@ test('sigue la cadena A -> B -> C y deja la guia en C', async () => {
   assert.deepStrictEqual([...db.guias.keys()], ['AN819600']);
 });
 
-test('no toca entregadas, ni si la nueva es su complemento, ni cambios de serie', async () => {
+test('no toca si la nueva es su complemento, ni cambios de serie', async () => {
   reiniciar();
-  guia('AN1', 'ENTREGADO_CDMX');
   guia('AN2', 'EN_BODEGA_CDMX', { complemento: 'AN3' });
   guia('BN4', 'EN_BODEGA_MTY');
-  db.reemplazos.set('AN1', 'AN11');
   db.reemplazos.set('AN2', 'AN3'); // la nueva es su propio complemento
   db.reemplazos.set('BN4', 'AN44'); // cambio de serie
   const r = await guias.aplicarReemplazosSad();
   assert.strictEqual(r.aplicados.length, 0);
-  assert.deepStrictEqual([...db.guias.keys()].sort(), ['AN1', 'AN2', 'BN4']);
+  assert.deepStrictEqual([...db.guias.keys()].sort(), ['AN2', 'BN4']);
   assert.strictEqual(db.bitacora.length, 0);
 });
 
@@ -237,4 +233,18 @@ test('reemplazo directo con la nueva ya registrada: elimina la anterior', async 
   assert.strictEqual(db.bitacora[0].tipo, 'ELIMINACION');
   // La etiqueta vieja ahora lleva a la guia que quedo
   assert.strictEqual((await guias.buscarGuiaReemplazada('AN819440')).numero_guia, 'AN819481');
+});
+
+test('una guia entregada tambien pasa al numero nuevo y sigue entregada (AN819435 -> AN819482)', async () => {
+  reiniciar();
+  guia('AN819435', 'ENTREGADO_CDMX');
+  db.reemplazos.set('AN819435', 'AN819482');
+  const r = await guias.aplicarReemplazosSad();
+  assert.deepStrictEqual(r.aplicados.map((x) => [x.anterior, x.nueva, !!x.eliminada]), [['AN819435', 'AN819482', false]]);
+  const g = db.guias.get('AN819482');
+  assert.strictEqual(g.estatus, 'ENTREGADO_CDMX');
+  assert.strictEqual(g.numero_anterior, 'AN819435');
+  assert.ok(!db.guias.has('AN819435'));
+  assert.deepStrictEqual([db.bitacora[0].tipo, db.bitacora[0].estatus], ['CANCELACION', 'ENTREGADO_CDMX']);
+  assert.strictEqual((await guias.buscarGuiaReemplazada('AN819435')).numero_guia, 'AN819482');
 });
