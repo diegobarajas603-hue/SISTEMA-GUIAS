@@ -777,12 +777,13 @@ async function renumerarGuia(client, anterior, nuevo, complemento) {
 // y A queda cancelada en la bitacora, conservando todo el historial y el
 // estatus en que iba el paquete. Responsable: "SAD".
 //
+// Si el numero nuevo ya se escaneo como su propia guia, esa es la que vale:
+// la anterior se elimina (constancia ELIMINACION en la bitacora, responsable
+// "SAD", con cuantos escaneos tenia).
+//
 // No se toca:
 //  - una guia ya entregada (su ciclo termino; si el SAD la refacturo despues,
 //    es un tema de cobranza, no de rastreo);
-//  - una guia cuyo numero nuevo ya existe aqui (alguien ya escaneo la
-//    etiqueta nueva): esas siguen en el reporte de estancadas con su
-//    reemplazo para que un administrador decida;
 //  - un reemplazo que cambia de serie (AN por BN), que no deberia pasar.
 const REEMPLAZOS_SAD_POR_CICLO = 100;
 const USUARIO_SAD = 'SAD';
@@ -806,7 +807,32 @@ async function reemplazarPorSad(anterior, nueva, { original = null } = {}) {
       'SELECT numero_guia FROM guias WHERE numero_guia = $1 OR complemento = $1',
       [nueva]
     );
-    if (ocupada.length) return await sinCambio(`${nueva} ya esta registrada`);
+    const otra = ocupada.find((g) => g.numero_guia !== anterior);
+    if (otra) {
+      // El numero nuevo ya se escaneo como su propia guia: esa es la que vale
+      // y la anterior sobra. Se elimina como una eliminacion manual (constancia
+      // en la bitacora antes de borrar, con cuantos escaneos tenia).
+      const { rows: cuenta } = await client.query('SELECT COUNT(*)::int AS n FROM eventos WHERE numero_guia = $1', [anterior]);
+      const motivo = original
+        ? `${anterior} esta cancelada en el SAD; la factura vigente que sustituye a ${original} es ${nueva}, que ya estaba registrada como la guia ${otra.numero_guia}. Se elimino la guia duplicada (Consecutivo de facturas)`
+        : `El SAD sustituyo la factura ${anterior} por ${nueva}, que ya estaba registrada como la guia ${otra.numero_guia}. Se elimino la guia duplicada (Consecutivo de facturas)`;
+      await registrarBitacora(client, {
+        tipo: 'ELIMINACION',
+        numeroGuia: anterior,
+        numeroNuevo: nueva,
+        motivo,
+        usuario: USUARIO_SAD,
+        estatus: guia.estatus,
+        complemento: guia.complemento,
+        eventos: cuenta[0].n,
+      });
+      await client.query('DELETE FROM eventos WHERE numero_guia = $1', [anterior]);
+      await client.query('DELETE FROM guias WHERE numero_guia = $1', [anterior]);
+      await client.query('COMMIT');
+      return { aplicado: true, eliminada: true, anterior, nueva };
+    }
+    // El numero nuevo es el complemento de esta misma guia: no hay nada que mover
+    if (ocupada.length) return await sinCambio(`${nueva} ya es el complemento de ${anterior}`);
 
     // El complemento (cobro adicional) sigue siendo del mismo paquete: se
     // conserva para que su etiqueta siga encontrando la guia
@@ -852,7 +878,8 @@ async function aplicarReemplazosSad() {
     `SELECT r.anterior FROM reemplazos r
        JOIN guias g ON g.numero_guia = r.anterior
       WHERE g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
-        AND NOT EXISTS (SELECT 1 FROM guias x WHERE x.numero_guia = r.nueva OR x.complemento = r.nueva)
+        -- La guia que ya tiene la nueva como complemento no tiene nada que mover
+        AND g.complemento IS DISTINCT FROM r.nueva
       ORDER BY r.anterior
       LIMIT $1`,
     [REEMPLAZOS_SAD_POR_CICLO]
@@ -890,8 +917,13 @@ async function aplicarReemplazosSad() {
       omitidos.push({ aplicado: false, anterior, nueva, motivo: e.message });
     }
   }
-  if (aplicados.length) {
-    console.log(`[sad] Reemplazadas segun el SAD: ${aplicados.map((r) => `${r.anterior} -> ${r.nueva}`).join(', ')}`);
+  const movidas = aplicados.filter((r) => !r.eliminada);
+  const eliminadas = aplicados.filter((r) => r.eliminada);
+  if (movidas.length) {
+    console.log(`[sad] Reemplazadas segun el SAD: ${movidas.map((r) => `${r.anterior} -> ${r.nueva}`).join(', ')}`);
+  }
+  if (eliminadas.length) {
+    console.log(`[sad] Eliminadas por duplicadas (la nueva ya estaba registrada): ${eliminadas.map((r) => `${r.anterior} (nueva ${r.nueva})`).join(', ')}`);
   }
   return { aplicados, omitidos };
 }
