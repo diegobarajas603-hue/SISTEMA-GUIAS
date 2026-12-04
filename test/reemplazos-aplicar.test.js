@@ -248,3 +248,18 @@ test('una guia entregada tambien pasa al numero nuevo y sigue entregada (AN81943
   assert.deepStrictEqual([db.bitacora[0].tipo, db.bitacora[0].estatus], ['CANCELACION', 'ENTREGADO_CDMX']);
   assert.strictEqual((await guias.buscarGuiaReemplazada('AN819435')).numero_guia, 'AN819482');
 });
+
+test('no da de alta numeros con digitos de menos o de mas (AN81990)', async () => {
+  reiniciar();
+  for (const [n, plaza] of [['AN81990', 'MTY'], ['AN81999', 'MTY'], ['AN12345678', 'MTY'], ['BN102282', 'CDMX'], ['BN1A22829', 'CDMX']]) {
+    await assert.rejects(guias.escanearGuia(n, plaza, 'bodega', 'op'), /Numero de guia invalido/);
+  }
+  assert.strictEqual(db.guias.size, 0);
+});
+
+test('una guia existente con numero corto se sigue pudiendo mover', async () => {
+  reiniciar();
+  guia('AN81990', 'EN_TRANSITO_A_CDMX');
+  // El error ya no es de formato: la guia existe y el escaneo sigue su flujo
+  await assert.rejects(guias.escanearGuia('AN81990', 'CDMX', 'domicilio', 'op'), (e) => !/Numero de guia invalido/.test(e.message));
+});
