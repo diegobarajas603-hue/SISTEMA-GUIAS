@@ -296,6 +296,27 @@ function validarPrefijoSalida(numeroGuia, plaza) {
   throw new Error(`Numero de guia invalido: las salidas de ${plaza} empiezan con ${propio}`);
 }
 
+// Cuantos digitos lleva cada serie despues del prefijo. Hoy las AN tienen 6
+// (AN819249) y las BN 7 (BN1022829); se acepta uno mas para cuando los
+// folios del SAD crezcan. Un numero mas corto es una captura mal hecha: el
+// 26-nov se dieron de alta AN81990..AN81999 (un digito menos) y se quedaron
+// "en transito" para siempre.
+const DIGITOS_SERIE = { AN: [6, 7], BN: [7, 8] };
+
+// Solo al dar de alta una guia nueva: las que ya existen se siguen moviendo
+// aunque su numero no cumpla
+function validarDigitosNueva(numeroGuia) {
+  const m = /^(AN|BN)(.*)$/.exec(numeroGuia);
+  if (!m) return;
+  const [min, max] = DIGITOS_SERIE[m[1]];
+  if (!new RegExp(`^\\d{${min},${max}}$`).test(m[2])) {
+    throw new Error(
+      `Numero de guia invalido: ${numeroGuia}. Las guias ${m[1]} llevan ${min} digitos despues de ${m[1]} ` +
+        `(por ejemplo ${m[1] === 'AN' ? 'AN819249' : 'BN1022829'}). Revisa que se haya leido completo.`
+    );
+  }
+}
+
 // Plaza de la que sale una guia: la dice el prefijo (AN = MTY, BN = CDMX) y,
 // en guias antiguas sin prefijo, la columna origen.
 function plazaDeSalida(numeroGuia, guia) {
@@ -390,6 +411,8 @@ async function escanearGuia(numeroGuia, plaza, modo = 'bodega', usuario = null, 
   if (guia) numeroGuia = guia.numero_guia;
 
   if (!guia) {
+    // Antes que nada: un numero con digitos de menos o de mas no se da de alta
+    validarDigitosNueva(numeroGuia);
     // Una guia de la otra plaza (una BN escaneada en MTY) que nunca se
     // escaneo al salir: si el SAD la tiene facturada, ya viene embarcada y
     // este escaneo es su LLEGADA. Sin factura en el SAD se rechaza como antes,
