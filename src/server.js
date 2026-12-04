@@ -620,7 +620,10 @@ app.get('/api/publico/guias/:numeroGuia', seguro(async (req, res) => {
 function eventoDocumentada(factura, guia) {
   const plaza = factura.plaza_origen === 'MTY' ? 'MTY' : 'CDMX';
   let fecha = factura.registrada_en || factura.visto_en;
-  if (!factura.registrada_en && guia && new Date(guia.creado_en) < new Date(fecha)) fecha = guia.creado_en;
+  // Nunca despues del alta de la guia: una guia que el SAD reemplazo tiene
+  // una factura nueva, posterior a su salida, y "documentado" saldria al
+  // final del historial del cliente
+  if (guia && new Date(guia.creado_en) < new Date(fecha)) fecha = guia.creado_en;
   return { accion: 'DOCUMENTADA', descripcion: `Envio documentado en ${plaza}`, creado_en: fecha };
 }
 

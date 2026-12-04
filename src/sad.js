@@ -202,11 +202,11 @@ function cabeceraCookies() {
   return Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
-async function pedir(ruta, opciones = {}) {
+async function pedir(ruta, { tiempoMs = TIEMPO_LIMITE_MS, ...opciones } = {}) {
   const res = await fetch(ruta.startsWith('http') ? ruta : BASE + ruta, {
     ...opciones,
     redirect: 'manual',
-    signal: AbortSignal.timeout(TIEMPO_LIMITE_MS),
+    signal: AbortSignal.timeout(tiempoMs),
     headers: { 'User-Agent': 'SistemaGuias/1.0', Cookie: cabeceraCookies(), ...(opciones.headers || {}) },
   });
   guardarCookies(res);
@@ -240,11 +240,12 @@ async function iniciarSesion() {
   }
 }
 
-// Pide una pagina del SAD; si la sesion vencio, vuelve a entrar una vez
-async function pagina(ruta) {
+// Pide una pagina del SAD; si la sesion vencio, vuelve a entrar una vez.
+// tiempoMs: para pantallas pesadas (el Consecutivo de facturas de 60 dias)
+async function pagina(ruta, { tiempoMs } = {}) {
   for (let intento = 0; intento < 2; intento++) {
     if (!Object.keys(cookies).length) await iniciarSesion();
-    const res = await pedir(ruta);
+    const res = await pedir(ruta, { tiempoMs });
     if (esPantallaDeAcceso(res)) {
       await res.arrayBuffer();
       cookies = {};
@@ -489,7 +490,9 @@ async function leerReemplazos() {
   const filas = [];
   for (let p = 0; p < MAX_PAGINAS; p++) {
     params.set('regs_offset', String(p));
-    const { filas: pag, paginas } = leerConsecutivoSad(await pagina(`/sale/reports/invoice-sales/?${params}`));
+    // 250 filas de 60 dias: el SAD a veces tarda mas de los 30 s normales
+    const html = await pagina(`/sale/reports/invoice-sales/?${params}`, { tiempoMs: 2 * TIEMPO_LIMITE_MS });
+    const { filas: pag, paginas } = leerConsecutivoSad(html);
     filas.push(...pag);
     if (!pag.length || paginas == null || p + 1 >= paginas) break;
   }
