@@ -1,9 +1,9 @@
-// Ejecutivo (quien capturo la venta en el SAD), camion de la Carta Porte y
+// Camion de la Carta Porte (unidad, caja, chofer), cliente y
 // busqueda de ventas por folio. HTML con la misma estructura que el SAD real
 // (venta AN819249, 4-dic-2026), sin ids ni correos reales.
 const test = require('node:test');
 const assert = require('node:assert');
-const { leerVenta, leerBusquedaVentas, nombreEjecutivo } = require('../src/sad');
+const { leerVenta, leerBusquedaVentas } = require('../src/sad');
 
 const VENTA = `<html><head><title> venta # AN819249 @t SAD, Tauro.</title></head><body>
 <div class="container clientContainer"> <div class="area1"> Cliente: </div> <div class="area2"> 4217 - HOLBERT DE MEXICO </div> </div>
@@ -16,28 +16,19 @@ const VENTA = `<html><head><title> venta # AN819249 @t SAD, Tauro.</title></head
 <div class="container registredDataContainer"> <div class="area1"> Registrado por </div> <div class="area2" id="registred_by_oringin"> alexacab / 23-11-2026 08:49 </div> </div>
 </body></html>`;
 
-test('lee unidad, caja, chofer, cliente y el ejecutivo de la venta', () => {
+test('lee unidad, caja, chofer y cliente de la venta', () => {
   const v = leerVenta(VENTA);
   assert.strictEqual(v.folio, 'AN819249');
   assert.strictEqual(v.unidad, 'TR-181');
   assert.strictEqual(v.remolque, 'C-269 - 53 PIES - 25 TONELADAS');
   assert.strictEqual(v.chofer, 'SERGIO TORRES MARTINEZ');
-  assert.strictEqual(v.registradoPor, 'alexacab');
   assert.strictEqual(v.cliente, '4217 - HOLBERT DE MEXICO');
   assert.strictEqual(v.tipoEntrega, 'domicilio');
 });
 
-test('venta sin Carta Porte ni registro: todo queda en null', () => {
+test('venta sin Carta Porte: unidad y chofer quedan en null', () => {
   const v = leerVenta('<html><title> venta # AN1 @t SAD</title></html>');
-  assert.deepStrictEqual([v.unidad, v.chofer, v.registradoPor], [null, null, null]);
-});
-
-test('nombre del ejecutivo a partir del usuario del SAD', () => {
-  assert.strictEqual(nombreEjecutivo('alexacab'), 'Alecxa');
-  assert.strictEqual(nombreEjecutivo('angela'), 'Angela');
-  assert.strictEqual(nombreEjecutivo('IBONNE'), 'Ibonne');
-  assert.strictEqual(nombreEjecutivo('alberto'), 'Alberto');
-  assert.strictEqual(nombreEjecutivo(null), null);
+  assert.deepStrictEqual([v.unidad, v.chofer], [null, null]);
 });
 
 const BUSQUEDA = `

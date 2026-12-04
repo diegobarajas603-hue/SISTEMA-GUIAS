@@ -131,10 +131,8 @@ async function initSad() {
     ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS unidad TEXT;
     ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS remolque TEXT;
     ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS remolque2 TEXT;
-    -- Usuario del SAD que capturo la venta (el ejecutivo que la lleva)
-    ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS registrado_por TEXT;
     -- Ultima vez que se volvio a leer el detalle de una guia activa a la que
-    -- le faltaba camion, chofer o ejecutivo
+    -- le faltaba camion o chofer
     ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS datos_revisados_en TIMESTAMPTZ;
 
     -- Marcas de una sola vez (p. ej. que ya se hizo la carga historica)
@@ -337,9 +335,6 @@ function leerVenta(html) {
   const dest = iDest >= 0 ? html.slice(iDest, iDest + 8000) : '';
   const estatus = /class="container statusContainer">[\s\S]*?class="area2">([\s\S]*?)<\/div>/.exec(html);
   const registro = /id="registred_by_oringin">[^<]*?(\d{2})-(\d{2})-(\d{4})\s+(\d{2}):(\d{2})/.exec(html);
-  // Quien capturo la venta ("alexacab / 23-11-2026 08:49"): es el ejecutivo
-  // que la lleva. El campo Vendedor del SAD dice "admin" en todas.
-  const registradoPor = /id="registred_by_oringin">\s*([^<\/]+?)\s*\//.exec(html);
   const cliente = /class="container clientContainer">[\s\S]*?class="area2">([\s\S]*?)<\/div>/.exec(html);
 
   // Camion: unidad, remolque(s) y chofer del flete
@@ -367,7 +362,6 @@ function leerVenta(html) {
     unidad: vehiculo('Unidad'),
     remolque: vehiculo('Remolque'),
     remolque2: vehiculo('Remolque 2'),
-    registradoPor: registradoPor ? registradoPor[1].trim().toLowerCase() || null : null,
     cliente: cliente ? texto(cliente[1]) || null : null,
     registradaEn: registro
       ? new Date(`${registro[3]}-${registro[2]}-${registro[1]}T${registro[4]}:${registro[5]}:00${ZONA}`)
@@ -395,15 +389,6 @@ function leerBusquedaVentas(html) {
     });
   }
   return ventas;
-}
-
-// Nombre del ejecutivo a partir de su usuario del SAD. Casi todos usan su
-// nombre como usuario (angela, ibonne, alberto); los que no, van aqui.
-const NOMBRES_EJECUTIVO = { alexacab: 'Alecxa' };
-function nombreEjecutivo(usuario) {
-  const u = String(usuario || '').trim().toLowerCase();
-  if (!u) return null;
-  return NOMBRES_EJECUTIVO[u] || u.charAt(0).toUpperCase() + u.slice(1);
 }
 
 // Reporte "Consecutivo de facturas" con "Facturas Remplazadas: Si". Cada fila
@@ -632,7 +617,7 @@ async function leerDetalle(numeroGuia, ventaId) {
     await pool.query('UPDATE facturas_sad SET detalle_en = $2 WHERE numero_guia = $1', [numeroGuia, new Date()]);
     return false;
   }
-  // Camion, chofer y ejecutivo: un dato que ya se tenia no se borra si en
+  // Camion y chofer: un dato que ya se tenia no se borra si en
   // esta lectura viene vacio
   await pool.query(
     `UPDATE facturas_sad SET remitente_sucursal = $2, destinatario = $3, destinatario_sucursal = $4,
@@ -642,12 +627,11 @@ async function leerDetalle(numeroGuia, ventaId) {
             detalle_en = $10,
             chofer = COALESCE($11, chofer), unidad = COALESCE($12, unidad),
             remolque = COALESCE($13, remolque), remolque2 = COALESCE($14, remolque2),
-            registrado_por = COALESCE($15, registrado_por),
-            cliente = COALESCE(cliente, $16)
+            cliente = COALESCE(cliente, $15)
       WHERE numero_guia = $1`,
     [numeroGuia, v.remitenteSucursal, v.destinatario, v.destinatarioSucursal, v.tipoEntrega,
       v.telefono, v.direccion, v.registradaEn, v.estatus === 'cancelada', new Date(),
-      v.chofer, v.unidad, v.remolque, v.remolque2, v.registradoPor, v.cliente]
+      v.chofer, v.unidad, v.remolque, v.remolque2, v.cliente]
   );
   return true;
 }
@@ -660,7 +644,7 @@ async function leerDetalle(numeroGuia, ventaId) {
 // pero cuya factura nunca se leyo (anteriores a la conexion, o fuera de los
 // embarques recientes). Para las que siguen activas (no entregadas):
 //  - las que no tienen factura: se busca su folio en el SAD;
-//  - las que no tienen camion ni chofer, o no tienen ejecutivo: se vuelve a
+//  - las que no tienen camion ni chofer: se vuelve a
 //    leer su detalle, cada 6 horas como maximo, hasta que lo tengan.
 const BUSQUEDAS_POR_CICLO = 10;
 const RELECTURAS_POR_CICLO = 20;
@@ -710,7 +694,7 @@ async function completarGuiasActivas() {
        JOIN guias g ON g.numero_guia = f.numero_guia OR g.complemento = f.numero_guia
       WHERE g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
         AND f.venta_id IS NOT NULL AND f.detalle_en IS NOT NULL AND f.detalle_fallos < 3
-        AND ((f.unidad IS NULL AND f.chofer IS NULL) OR f.registrado_por IS NULL)
+        AND f.unidad IS NULL AND f.chofer IS NULL
         AND (f.datos_revisados_en IS NULL OR f.datos_revisados_en < now() - interval '6 hours')`
   );
   incompletas.sort((a, b) => (a.datos_revisados_en ? 1 : 0) - (b.datos_revisados_en ? 1 : 0) ||
@@ -852,7 +836,7 @@ async function sincronizar({ forzar = false } = {}) {
     // Despues de las canceladas: una factura cancelada nunca sale en transito
     const enTransito = await marcarEnTransito();
     const detalles = await completarDetalles();
-    // Camion, chofer y ejecutivo de las guias activas que no los tienen. Si
+    // Camion y chofer de las guias activas que no los tienen. Si
     // falla, se anota y el ciclo sigue.
     let activas = { encontradas: 0, releidas: 0 };
     try {
@@ -964,9 +948,7 @@ async function facturaDe(numeroGuia, db = pool) {
     'SELECT *, (fecha_embarque >= $2::date) AS desde_inicio FROM facturas_sad WHERE numero_guia = $1',
     [numeroGuia, desde()]
   );
-  const f = rows[0] || null;
-  if (f) f.ejecutivo = nombreEjecutivo(f.registrado_por);
-  return f;
+  return rows[0] || null;
 }
 
 // Aviso al registrar una guia nueva con el escaneo. Nunca bloquea el
@@ -1095,6 +1077,5 @@ module.exports = {
   leerEmbarque,
   leerConsecutivoSad,
   leerBusquedaVentas,
-  nombreEjecutivo,
   completarGuiasActivas,
 };
