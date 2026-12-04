@@ -3,6 +3,7 @@ const fs = require('fs');
 const PDFDocument = require('pdfkit');
 const { pool } = require('./db');
 const { reemplazosDe } = require('./reemplazos');
+const { nombreEjecutivo } = require('./sad');
 const { PLAZAS, NOMBRES_PLAZA, otraPlaza, plazaDeEstatus } = require('./estatus');
 
 // ---------------------------------------------------------------------------
@@ -67,7 +68,7 @@ async function salidasDelDia({ fecha, plaza } = {}) {
     `SELECT e.numero_guia, e.plaza, e.creado_en,
             COALESCE(u.nombre, e.usuario) AS operador,
             g.complemento, g.estatus AS estatus_actual,
-            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque, f.unidad, f.remolque, f.remolque2, f.chofer
+            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque, f.unidad, f.remolque, f.remolque2, f.chofer, f.registrado_por
        FROM eventos e
        LEFT JOIN usuarios u ON u.usuario = e.usuario
        LEFT JOIN guias g ON g.numero_guia = e.numero_guia
@@ -132,7 +133,7 @@ async function entregasEnRango({ desde, hasta, plaza } = {}) {
     `SELECT e.numero_guia, e.plaza, e.creado_en, e.descripcion,
             COALESCE(u.nombre, e.usuario) AS operador,
             g.complemento,
-            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque, f.unidad, f.remolque, f.remolque2, f.chofer
+            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque, f.unidad, f.remolque, f.remolque2, f.chofer, f.registrado_por
        FROM eventos e
        LEFT JOIN usuarios u ON u.usuario = e.usuario
        LEFT JOIN guias g ON g.numero_guia = e.numero_guia
@@ -164,7 +165,7 @@ async function guiasEnBodega({ plaza } = {}) {
   const { rows } = await pool.query(
     `SELECT g.numero_guia, g.complemento, g.estatus,
             COALESCE(g.estatus_desde, g.actualizado_en) AS llegada,
-            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque, f.unidad, f.remolque, f.remolque2, f.chofer
+            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque, f.unidad, f.remolque, f.remolque2, f.chofer, f.registrado_por
        FROM guias g
        LEFT JOIN facturas_sad f ON f.numero_guia = g.numero_guia
       WHERE g.estatus = ANY($1::text[])
@@ -209,7 +210,7 @@ async function guiasEstancadas({ plaza, dias } = {}) {
 
   const { rows } = await pool.query(
     `SELECT g.numero_guia, g.complemento, g.numero_anterior, g.estatus, g.estatus_desde,
-            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque, f.unidad, f.remolque, f.remolque2, f.chofer
+            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque, f.unidad, f.remolque, f.remolque2, f.chofer, f.registrado_por
        FROM guias g
        LEFT JOIN facturas_sad f ON f.numero_guia = g.numero_guia
       WHERE g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX') AND g.estatus_desde <= $1
@@ -243,6 +244,7 @@ async function guiasEstancadas({ plaza, dias } = {}) {
   for (const g of guias) {
     g.reemplazo = reemplazo.get(g.numero_guia) || (g.complemento && reemplazo.get(g.complemento)) || null;
     g.reemplazo_estatus = g.reemplazo ? estatusNueva.get(g.reemplazo) || null : null;
+    g.ejecutivo = nombreEjecutivo(g.registrado_por);
   }
   const reemplazadas = guias.filter((g) => g.reemplazo).length;
 
@@ -304,14 +306,16 @@ const COL_BODEGA = [
 ];
 // Estancadas: la ultima columna va en blanco para anotar a mano que paso
 // con cada guia, y por eso las filas son mas altas: hay que poder escribir.
+// Cliente con el ejecutivo debajo; unidad y caja con el chofer debajo
 const COL_ESTANCADAS = [
   COL_NUM,
-  { titulo: 'GUIA', ancho: 74 },
-  { titulo: 'CLIENTE / DESTINATARIO', ancho: 126 },
-  { titulo: 'ESTATUS', ancho: 88 },
-  { titulo: 'SIN MOVER', ancho: 60 },
-  { titulo: 'DÍAS', ancho: 48 },
-  { titulo: 'REEMPLAZO', ancho: ANCHO - 30 - 74 - 126 - 88 - 60 - 48 },
+  { titulo: 'GUIA', ancho: 68 },
+  { titulo: 'CLIENTE / EJECUTIVO', ancho: 104 },
+  { titulo: 'ESTATUS', ancho: 70 },
+  { titulo: 'SIN MOVER', ancho: 57 },
+  { titulo: 'DÍAS', ancho: 34 },
+  { titulo: 'UNIDAD / CHOFER', ancho: 88 },
+  { titulo: 'REEMPLAZO', ancho: ANCHO - 30 - 68 - 104 - 70 - 57 - 34 - 88 },
 ];
 const ALTO_FILA = 19;
 const ALTO_FILA_ANOTAR = 28;
@@ -438,6 +442,24 @@ function celdaUnidad(f) {
   return { texto: f.unidad || '-', negrita: true, sub: cajas ? `Caja ${cajas}` : null };
 }
 
+// Estancadas: cliente arriba y ejecutivo debajo (quien la lleva en el SAD)
+function celdaClienteEjecutivo(f) {
+  const ejecutivo = nombreEjecutivo(f.registrado_por);
+  if (!f.cliente && !f.destinatario) {
+    return { texto: 'sin dato del SAD', gris: true, chica: true, sub: ejecutivo ? `Ejecutivo: ${ejecutivo}` : null };
+  }
+  return { texto: f.cliente || f.destinatario, chica: true, sub: `Ejecutivo: ${ejecutivo || 'sin dato'}` };
+}
+
+// Estancadas: "TR-181 · C-269" arriba y el chofer debajo
+function celdaUnidadChofer(f) {
+  if (!f.unidad && !f.remolque && !f.chofer) return { texto: 'sin dato', gris: true, chica: true };
+  const cajas = [codigoCaja(f.remolque), codigoCaja(f.remolque2)].filter(Boolean).join('+');
+  // Nombre y primer apellido: el nombre completo no cabe en la columna
+  const chofer = f.chofer ? f.chofer.split(/\s+/).slice(0, 2).join(' ') : null;
+  return { texto: [f.unidad, cajas].filter(Boolean).join(' · ') || '-', negrita: true, sub: chofer };
+}
+
 // Ocurre / Domicilio con el telefono debajo
 function celdaEntrega(f) {
   const tipo = ENTREGA_TXT[f.entrega_sad];
@@ -562,10 +584,11 @@ function generarPdfEstancadas(datos, generadoPor, stream) {
     secciones: secciones(plaza, guias, (p) => `${NOMBRES_PLAZA[p].toUpperCase()}: EN BODEGA, EN REPARTO O EN CAMINO HACIA ALLA`),
     celdas: (f) => [
       { texto: guiaConComplemento(f), negrita: true },
-      celdaCliente(f),
+      celdaClienteEjecutivo(f),
       { texto: textoEstatus(f.estatus), chica: true },
       { texto: fmtFechaCorta.format(new Date(f.estatus_desde)), chica: true },
       { texto: textoDias(f.dias), negrita: true, color: AMBAR },
+      celdaUnidadChofer(f),
       celdaReemplazo(f),
     ],
   });
@@ -774,10 +797,10 @@ function aCsv(encabezados, filas) {
 }
 
 // Columnas del SAD que llevan todos los reportes en Excel
-const ENC_SAD = ['Cliente', 'Destinatario', 'Entrega (SAD)', 'Telefono', 'Embarque', 'Unidad', 'Caja', 'Caja 2', 'Chofer'];
+const ENC_SAD = ['Cliente', 'Destinatario', 'Entrega (SAD)', 'Telefono', 'Embarque', 'Unidad', 'Caja', 'Caja 2', 'Chofer', 'Ejecutivo'];
 function datosSad(f) {
   return [f.cliente, f.destinatario, ENTREGA_TXT[f.entrega_sad] || '', f.telefono, f.embarque,
-    f.unidad, f.remolque, f.remolque2, f.chofer];
+    f.unidad, f.remolque, f.remolque2, f.chofer, nombreEjecutivo(f.registrado_por)];
 }
 
 function csvSalidas({ salidas }) {

@@ -131,6 +131,11 @@ async function initSad() {
     ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS unidad TEXT;
     ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS remolque TEXT;
     ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS remolque2 TEXT;
+    -- Usuario del SAD que capturo la venta (el ejecutivo que la lleva)
+    ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS registrado_por TEXT;
+    -- Ultima vez que se volvio a leer el detalle de una guia activa a la que
+    -- le faltaba camion, chofer o ejecutivo
+    ALTER TABLE facturas_sad ADD COLUMN IF NOT EXISTS datos_revisados_en TIMESTAMPTZ;
 
     -- Marcas de una sola vez (p. ej. que ya se hizo la carga historica)
     CREATE TABLE IF NOT EXISTS sad_marcas (
@@ -332,6 +337,10 @@ function leerVenta(html) {
   const dest = iDest >= 0 ? html.slice(iDest, iDest + 8000) : '';
   const estatus = /class="container statusContainer">[\s\S]*?class="area2">([\s\S]*?)<\/div>/.exec(html);
   const registro = /id="registred_by_oringin">[^<]*?(\d{2})-(\d{2})-(\d{4})\s+(\d{2}):(\d{2})/.exec(html);
+  // Quien capturo la venta ("alexacab / 23-11-2026 08:49"): es el ejecutivo
+  // que la lleva. El campo Vendedor del SAD dice "admin" en todas.
+  const registradoPor = /id="registred_by_oringin">\s*([^<\/]+?)\s*\//.exec(html);
+  const cliente = /class="container clientContainer">[\s\S]*?class="area2">([\s\S]*?)<\/div>/.exec(html);
 
   // Camion: unidad, remolque(s) y chofer del flete
   const vehiculo = (etiqueta) => {
@@ -358,10 +367,43 @@ function leerVenta(html) {
     unidad: vehiculo('Unidad'),
     remolque: vehiculo('Remolque'),
     remolque2: vehiculo('Remolque 2'),
+    registradoPor: registradoPor ? registradoPor[1].trim().toLowerCase() || null : null,
+    cliente: cliente ? texto(cliente[1]) || null : null,
     registradaEn: registro
       ? new Date(`${registro[3]}-${registro[2]}-${registro[1]}T${registro[4]}:${registro[5]}:00${ZONA}`)
       : null,
   };
+}
+
+// Busqueda de ventas por folio (/sale/search/?folio=): cada resultado es un
+// <div class="item [CANCELED]" id="item_309741"> con su id, el folio y el
+// cliente. Un folio puede salir dos veces (BN1022829 tiene dos ventas).
+function leerBusquedaVentas(html) {
+  const ventas = [];
+  const bloques = String(html || '').split(/<div class="item\b/).slice(1);
+  for (const b of bloques) {
+    const clase = /^[^"]*/.exec(b)[0];
+    const id = /<div value="id" class="id">\s*(\d+)\s*<\/div>/.exec(b);
+    const folio = /<div class="folio">([\s\S]*?)<\/div>/.exec(b);
+    const cliente = /<div class="client">([\s\S]*?)<\/div>/.exec(b);
+    if (!id || !folio) continue;
+    ventas.push({
+      ventaId: Number(id[1]),
+      folio: texto(folio[1]).toUpperCase(),
+      cliente: cliente ? texto(cliente[1]) || null : null,
+      cancelada: /\bCANCELED\b/.test(clase),
+    });
+  }
+  return ventas;
+}
+
+// Nombre del ejecutivo a partir de su usuario del SAD. Casi todos usan su
+// nombre como usuario (angela, ibonne, alberto); los que no, van aqui.
+const NOMBRES_EJECUTIVO = { alexacab: 'Alecxa' };
+function nombreEjecutivo(usuario) {
+  const u = String(usuario || '').trim().toLowerCase();
+  if (!u) return null;
+  return NOMBRES_EJECUTIVO[u] || u.charAt(0).toUpperCase() + u.slice(1);
 }
 
 // Reporte "Consecutivo de facturas" con "Facturas Remplazadas: Si". Cada fila
@@ -566,38 +608,118 @@ async function completarDetalles() {
   );
   let leidos = 0;
   for (const r of rows) {
-    let v;
-    try {
-      v = leerVenta(await pagina(`/sale/view/?id=${r.venta_id}`));
-    } catch (e) {
-      // Una factura que no carga no debe frenar el ciclo: se anota el fallo
-      // y se sigue con la siguiente (se reintenta hasta 3 veces en total)
-      console.warn(`[sad] No se pudo leer el detalle de ${r.numero_guia}:`, e.message);
-      await pool.query('UPDATE facturas_sad SET detalle_fallos = detalle_fallos + 1 WHERE numero_guia = $1', [r.numero_guia]);
-      continue;
-    }
-    // Si el folio de la pantalla no coincide, el id no corresponde: no se
-    // guarda nada para no mezclar datos de otra factura
-    if (v.folio && v.folio !== r.numero_guia) {
-      console.warn(`[sad] La venta ${r.venta_id} es ${v.folio}, se esperaba ${r.numero_guia}`);
-      await pool.query('UPDATE facturas_sad SET detalle_en = $2 WHERE numero_guia = $1', [r.numero_guia, new Date()]);
-      continue;
-    }
-    await pool.query(
-      `UPDATE facturas_sad SET remitente_sucursal = $2, destinatario = $3, destinatario_sucursal = $4,
-              tipo_entrega = $5, telefono = $6, direccion = $7, registrada_en = $8,
-              cancelada = cancelada OR $9,
-              cancelada_en = CASE WHEN $9 AND NOT cancelada THEN $10 ELSE cancelada_en END,
-              detalle_en = $10,
-              chofer = $11, unidad = $12, remolque = $13, remolque2 = $14
-        WHERE numero_guia = $1`,
-      [r.numero_guia, v.remitenteSucursal, v.destinatario, v.destinatarioSucursal, v.tipoEntrega,
-        v.telefono, v.direccion, v.registradaEn, v.estatus === 'cancelada', new Date(),
-        v.chofer, v.unidad, v.remolque, v.remolque2]
-    );
-    leidos++;
+    if (await leerDetalle(r.numero_guia, r.venta_id)) leidos++;
   }
   return leidos;
+}
+
+// Lee el detalle de una venta y lo guarda en su factura. Regresa si se leyo.
+async function leerDetalle(numeroGuia, ventaId) {
+  let v;
+  try {
+    v = leerVenta(await pagina(`/sale/view/?id=${ventaId}`));
+  } catch (e) {
+    // Una factura que no carga no debe frenar el ciclo: se anota el fallo
+    // y se sigue con la siguiente (se reintenta hasta 3 veces en total)
+    console.warn(`[sad] No se pudo leer el detalle de ${numeroGuia}:`, e.message);
+    await pool.query('UPDATE facturas_sad SET detalle_fallos = detalle_fallos + 1 WHERE numero_guia = $1', [numeroGuia]);
+    return false;
+  }
+  // Si el folio de la pantalla no coincide, el id no corresponde: no se
+  // guarda nada para no mezclar datos de otra factura
+  if (v.folio && v.folio !== numeroGuia) {
+    console.warn(`[sad] La venta ${ventaId} es ${v.folio}, se esperaba ${numeroGuia}`);
+    await pool.query('UPDATE facturas_sad SET detalle_en = $2 WHERE numero_guia = $1', [numeroGuia, new Date()]);
+    return false;
+  }
+  // Camion, chofer y ejecutivo: un dato que ya se tenia no se borra si en
+  // esta lectura viene vacio
+  await pool.query(
+    `UPDATE facturas_sad SET remitente_sucursal = $2, destinatario = $3, destinatario_sucursal = $4,
+            tipo_entrega = $5, telefono = $6, direccion = $7, registrada_en = $8,
+            cancelada = cancelada OR $9,
+            cancelada_en = CASE WHEN $9 AND NOT cancelada THEN $10 ELSE cancelada_en END,
+            detalle_en = $10,
+            chofer = COALESCE($11, chofer), unidad = COALESCE($12, unidad),
+            remolque = COALESCE($13, remolque), remolque2 = COALESCE($14, remolque2),
+            registrado_por = COALESCE($15, registrado_por),
+            cliente = COALESCE(cliente, $16)
+      WHERE numero_guia = $1`,
+    [numeroGuia, v.remitenteSucursal, v.destinatario, v.destinatarioSucursal, v.tipoEntrega,
+      v.telefono, v.direccion, v.registradaEn, v.estatus === 'cancelada', new Date(),
+      v.chofer, v.unidad, v.remolque, v.remolque2, v.registradoPor, v.cliente]
+  );
+  return true;
+}
+
+// ---------- Guias activas sin datos del SAD ----------
+//
+// El detalle de una factura se lee una vez, poco despues de facturarse, y
+// la Carta Porte (unidad, caja, chofer) muchas veces se captura despues: esa
+// guia se quedaba "sin dato" para siempre. Tambien hay guias que existen aqui
+// pero cuya factura nunca se leyo (anteriores a la conexion, o fuera de los
+// embarques recientes). Para las que siguen activas (no entregadas):
+//  - las que no tienen factura: se busca su folio en el SAD;
+//  - las que no tienen camion ni chofer, o no tienen ejecutivo: se vuelve a
+//    leer su detalle, cada 6 horas como maximo, hasta que lo tengan.
+const BUSQUEDAS_POR_CICLO = 10;
+const RELECTURAS_POR_CICLO = 20;
+const FOLIO_SERIE = '^(AN[0-9]{6,7}|BN[0-9]{7,8})$';
+
+async function completarGuiasActivas() {
+  let encontradas = 0;
+  let releidas = 0;
+
+  const { rows: sinFactura } = await pool.query(
+    `SELECT g.numero_guia FROM guias g
+      WHERE g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
+        AND g.numero_guia ~ $2
+        AND NOT EXISTS (SELECT 1 FROM facturas_sad f WHERE f.numero_guia = g.numero_guia)
+      ORDER BY g.estatus_desde NULLS LAST
+      LIMIT $1`,
+    [BUSQUEDAS_POR_CICLO, FOLIO_SERIE]
+  );
+  for (const { numero_guia: folio } of sinFactura) {
+    let ventas;
+    try {
+      ventas = leerBusquedaVentas(await pagina(`/sale/search/?folio=${encodeURIComponent(folio)}&submit_=buscar`))
+        .filter((v) => v.folio === folio);
+    } catch (e) {
+      console.warn(`[sad] No se pudo buscar ${folio} en el SAD:`, e.message);
+      continue;
+    }
+    // La vigente si hay; si todas estan canceladas, la primera
+    const v = ventas.find((x) => !x.cancelada) || ventas[0] || null;
+    const ahora = new Date();
+    // Historica: solo completa datos de la guia; no entra a Por salir, al
+    // transito automatico ni a los avisos. Si el SAD no la tiene, la fila
+    // queda sin venta para no buscarla en cada ciclo.
+    await pool.query(
+      `INSERT INTO facturas_sad (numero_guia, plaza_origen, venta_id, cliente, cancelada, cancelada_en,
+                                 historica, visto_en, actualizado_en)
+       VALUES ($1, $2, $3, $4, $5, CASE WHEN $5 THEN $6::timestamptz END, TRUE, $6, $6)
+       ON CONFLICT (numero_guia) DO NOTHING`,
+      [folio, PLAZA_DE_SERIE[folio.slice(0, 2)], v ? v.ventaId : null, v ? v.cliente : null, Boolean(v && v.cancelada), ahora]
+    );
+    if (v && (await leerDetalle(folio, v.ventaId))) encontradas++;
+  }
+
+  const { rows: incompletas } = await pool.query(
+    `SELECT DISTINCT ON (f.numero_guia) f.numero_guia, f.venta_id, f.datos_revisados_en
+       FROM facturas_sad f
+       JOIN guias g ON g.numero_guia = f.numero_guia OR g.complemento = f.numero_guia
+      WHERE g.estatus NOT IN ('ENTREGADO_MTY', 'ENTREGADO_CDMX')
+        AND f.venta_id IS NOT NULL AND f.detalle_en IS NOT NULL AND f.detalle_fallos < 3
+        AND ((f.unidad IS NULL AND f.chofer IS NULL) OR f.registrado_por IS NULL)
+        AND (f.datos_revisados_en IS NULL OR f.datos_revisados_en < now() - interval '6 hours')`
+  );
+  incompletas.sort((a, b) => (a.datos_revisados_en ? 1 : 0) - (b.datos_revisados_en ? 1 : 0) ||
+    new Date(a.datos_revisados_en || 0) - new Date(b.datos_revisados_en || 0));
+  for (const r of incompletas.slice(0, RELECTURAS_POR_CICLO)) {
+    await pool.query('UPDATE facturas_sad SET datos_revisados_en = now() WHERE numero_guia = $1', [r.numero_guia]);
+    if (await leerDetalle(r.numero_guia, r.venta_id)) releidas++;
+  }
+  return { encontradas, releidas };
 }
 
 // Estatus de embarque del SAD que significan que el paquete ya salio de su
@@ -730,11 +852,20 @@ async function sincronizar({ forzar = false } = {}) {
     // Despues de las canceladas: una factura cancelada nunca sale en transito
     const enTransito = await marcarEnTransito();
     const detalles = await completarDetalles();
+    // Camion, chofer y ejecutivo de las guias activas que no los tienen. Si
+    // falla, se anota y el ciclo sigue.
+    let activas = { encontradas: 0, releidas: 0 };
+    try {
+      activas = await completarGuiasActivas();
+    } catch (e) {
+      console.warn('[sad] No se pudieron completar los datos de las guias activas:', e.message);
+    }
     // Al final: el detalle tambien puede revelar una cancelacion
     const eliminadas = await eliminarCreadasPorSadCanceladas();
     const resumen = {
       embarques: filas.length, nuevas, canceladas, enTransito, detalles, eliminadas,
       reemplazos: reemplazosLeidos, reemplazadas, reemplazosError,
+      activasEncontradas: activas.encontradas, activasReleidas: activas.releidas,
       viejasRevisadas: revision.revisadas, viejasCambiaron: revision.cambiaron, ms: Date.now() - inicio,
     };
     estado.ultimoExito = new Date().toISOString();
@@ -744,7 +875,8 @@ async function sincronizar({ forzar = false } = {}) {
       `[sad] ${filas.length} embarques leidos, ${nuevas} nuevos, ${canceladas} cancelados, ` +
         `${enTransito} puestos en transito, ${eliminadas} eliminadas por cancelacion, ${detalles} detalles, ` +
         `${reemplazosLeidos ? `${reemplazosLeidos.leidos} reemplazos (${reemplazosLeidos.nuevos} nuevos)` : 'reemplazos sin leer'}, ` +
-        `${reemplazadas} guias reemplazadas, ${resumen.ms} ms`
+        `${reemplazadas} guias reemplazadas, ${activas.encontradas} facturas encontradas por folio, ` +
+        `${activas.releidas} detalles releidos, ${resumen.ms} ms`
     );
     return resumen;
   } catch (e) {
@@ -832,7 +964,9 @@ async function facturaDe(numeroGuia, db = pool) {
     'SELECT *, (fecha_embarque >= $2::date) AS desde_inicio FROM facturas_sad WHERE numero_guia = $1',
     [numeroGuia, desde()]
   );
-  return rows[0] || null;
+  const f = rows[0] || null;
+  if (f) f.ejecutivo = nombreEjecutivo(f.registrado_por);
+  return f;
 }
 
 // Aviso al registrar una guia nueva con el escaneo. Nunca bloquea el
@@ -960,4 +1094,7 @@ module.exports = {
   leerVenta,
   leerEmbarque,
   leerConsecutivoSad,
+  leerBusquedaVentas,
+  nombreEjecutivo,
+  completarGuiasActivas,
 };
