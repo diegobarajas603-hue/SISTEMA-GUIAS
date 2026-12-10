@@ -62,6 +62,13 @@ const DETALLES_HISTORIA_POR_CICLO = 60;
 const REVISIONES_POR_CICLO = 15;
 const MAX_PAGINAS_HISTORIAL = 250;
 const TIEMPO_LIMITE_MS = 30 * 1000;
+// Tope de tiempo de un ciclo de lectura. Si el SAD esta lento, cada consulta
+// puede tardar hasta un minuto y un ciclo hace decenas: al pasar el tope se
+// dejan de pedir detalles, revisiones y reemplazos, y lo pendiente sigue en el
+// siguiente ciclo. Lo esencial (embarques y canceladas) se lee antes.
+const CICLO_MAX_MS = Math.max(Number(process.env.SAD_CICLO_MAX_MIN) || 3, 1) * 60 * 1000;
+let limiteCiclo = Infinity;
+const sinTiempo = () => Date.now() > limiteCiclo;
 
 const FOLIO_GUIA = /^(AN|BN)\d+$/;
 const PLAZA_DE_SERIE = { AN: 'MTY', BN: 'CDMX' };
@@ -269,7 +276,7 @@ async function pagina(ruta, { tiempoMs } = {}) {
       res = await pedir(ruta, { tiempoMs });
     } catch (e) {
       // Un tiempo agotado suele ser un tropiezo del SAD: se intenta una vez mas
-      if (e instanceof SadLento && lento++ === 0) {
+      if (e instanceof SadLento && !sinTiempo() && lento++ === 0) {
         intento--;
         continue;
       }
@@ -501,6 +508,10 @@ async function leerEmbarquesRecientes(avisos = []) {
   const limite = hoyMenos(DIAS);
   const filas = [];
   for (let p = 0; p < MAX_PAGINAS; p++) {
+    if (p > 0 && sinTiempo()) {
+      avisos.push(`embarques: se leyeron ${p} paginas, se acabo el tiempo del ciclo`);
+      break;
+    }
     let html;
     try {
       html = await pagina(`/route/embarque/search/?regs_offset=${p}&regs_display=50`);
@@ -551,6 +562,7 @@ async function leerReemplazos() {
   });
   const filas = [];
   for (let p = 0; p < MAX_PAGINAS; p++) {
+    if (p > 0 && sinTiempo()) break;
     params.set('regs_offset', String(p));
     // 250 filas de 60 dias: el SAD a veces tarda mas de los 30 s normales
     const html = await pagina(`/sale/reports/invoice-sales/?${params}`, { tiempoMs: 2 * TIEMPO_LIMITE_MS });
@@ -583,6 +595,7 @@ async function revisarPendientesViejas() {
   );
   let cambiaron = 0;
   for (const r of rows) {
+    if (sinTiempo()) break;
     let html;
     try {
       html = await pagina(`/route/embarque/view/?id=${r.embarque_id}`);
@@ -628,6 +641,7 @@ async function completarDetalles() {
   );
   let leidos = 0;
   for (const r of rows) {
+    if (sinTiempo()) break;
     if (await leerDetalle(r.numero_guia, r.venta_id)) leidos++;
   }
   return leidos;
@@ -699,6 +713,7 @@ async function completarGuiasActivas() {
     [BUSQUEDAS_POR_CICLO, FOLIO_SERIE]
   );
   for (const { numero_guia: folio } of sinFactura) {
+    if (sinTiempo()) break;
     let ventas;
     try {
       ventas = leerBusquedaVentas(await pagina(`/sale/search/?folio=${encodeURIComponent(folio)}&submit_=buscar`))
@@ -735,6 +750,7 @@ async function completarGuiasActivas() {
   incompletas.sort((a, b) => (a.datos_revisados_en ? 1 : 0) - (b.datos_revisados_en ? 1 : 0) ||
     new Date(a.datos_revisados_en || 0) - new Date(b.datos_revisados_en || 0));
   for (const r of incompletas.slice(0, RELECTURAS_POR_CICLO)) {
+    if (sinTiempo()) break;
     await pool.query('UPDATE facturas_sad SET datos_revisados_en = now() WHERE numero_guia = $1', [r.numero_guia]);
     if (await leerDetalle(r.numero_guia, r.venta_id)) releidas++;
   }
@@ -841,22 +857,26 @@ async function sincronizar({ forzar = false } = {}) {
   estado.enCurso = true;
   estado.ultimoIntento = new Date().toISOString();
   const inicio = Date.now();
+  limiteCiclo = inicio + CICLO_MAX_MS;
   // Cosas que fallaron sin tumbar el ciclo (se muestran en el panel)
   const avisos = [];
   try {
     let filas;
     try {
+      estado.paso = 'embarques';
       filas = await leerEmbarquesRecientes(avisos);
     } catch (e) {
       throw new Error(`Leyendo embarques: ${e.message}`);
     }
     const nuevas = await guardarEmbarques(filas);
     // Antes del transito automatico, para que tome los cambios de las viejas
+    estado.paso = 'revisando pendientes viejas';
     const revision = await revisarPendientesViejas();
     // Si el listado de canceladas no carga, se intenta en el siguiente ciclo:
     // el detalle de cada factura tambien detecta las cancelaciones
     let canceladas = 0;
     try {
+      estado.paso = 'canceladas';
       canceladas = await marcarCanceladas();
     } catch (e) {
       avisos.push(`canceladas: ${e.message}`);
@@ -873,8 +893,9 @@ async function sincronizar({ forzar = false } = {}) {
     let reemplazadas = 0;
     // Es la pantalla mas pesada del SAD: se lee cada REEMPLAZOS_CADA_MIN
     // minutos (o al pedir la lectura a mano), no cada 5
-    if (forzar || Date.now() - reemplazosLeidosEn >= REEMPLAZOS_CADA_MIN * 60000) {
+    if (!sinTiempo() && (forzar || Date.now() - reemplazosLeidosEn >= REEMPLAZOS_CADA_MIN * 60000)) {
       try {
+        estado.paso = 'reemplazos';
         reemplazosLeidos = await leerReemplazos();
         reemplazosLeidosEn = Date.now();
       } catch (e) {
@@ -892,12 +913,15 @@ async function sincronizar({ forzar = false } = {}) {
       console.warn('[sad] No se pudieron aplicar los reemplazos a las guias:', e.message);
     }
     // Despues de las canceladas: una factura cancelada nunca sale en transito
+    estado.paso = 'transito';
     const enTransito = await marcarEnTransito();
+    estado.paso = 'detalles de facturas';
     const detalles = await completarDetalles();
     // Camion y chofer de las guias activas que no los tienen. Si
     // falla, se anota y el ciclo sigue.
     let activas = { encontradas: 0, releidas: 0 };
     try {
+      estado.paso = 'guias activas';
       activas = await completarGuiasActivas();
     } catch (e) {
       avisos.push(`guias activas: ${e.message}`);
@@ -912,6 +936,7 @@ async function sincronizar({ forzar = false } = {}) {
       viejasRevisadas: revision.revisadas, viejasCambiaron: revision.cambiaron, ms: Date.now() - inicio,
       avisos,
     };
+    if (sinTiempo()) avisos.push(`la lectura paso de ${CICLO_MAX_MS / 60000} min; lo pendiente sigue en el siguiente ciclo`);
     estado.ultimoExito = new Date().toISOString();
     estado.ultimoError = null;
     estado.ultimoResumen = resumen;
@@ -930,6 +955,8 @@ async function sincronizar({ forzar = false } = {}) {
     throw e;
   } finally {
     estado.enCurso = false;
+    estado.paso = null;
+    limiteCiclo = Infinity;
   }
 }
 

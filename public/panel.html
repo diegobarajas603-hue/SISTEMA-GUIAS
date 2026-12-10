@@ -3449,7 +3449,7 @@
   function textoSincronizacion(e) {
     if (!e || !e.habilitado) return 'Conexion con el SAD apagada';
     if (e.ultimoError) return `Ultima lectura del SAD fallo: ${e.ultimoError}`;
-    if (!e.ultimoExito) return e.enCurso ? 'Leyendo el SAD por primera vez...' : 'Todavia no se lee el SAD';
+    if (!e.ultimoExito) return e.enCurso ? `Leyendo el SAD por primera vez${e.paso ? ` (${e.paso})` : ''}...` : 'Todavia no se lee el SAD';
     const inicio = e.desde ? ` · desde el ${e.desde.split('-').reverse().join('/')}` : '';
     const avisos = (e.ultimoResumen && e.ultimoResumen.avisos) || [];
     const aviso = avisos.length ? ` · con avisos: ${avisos.join('; ')}` : '';
