@@ -46,6 +46,9 @@ const DIAS_HISTORIAL = Math.min(Math.max(Number(process.env.SAD_DIAS_HISTORIAL) 
 // hace semanas. El reporte es chico (unas 50 filas al mes) y cabe en una
 // sola pagina de 250, asi que leerlo completo en cada ciclo cuesta poco.
 const DIAS_REEMPLAZOS = Math.min(Math.max(Number(process.env.SAD_DIAS_REEMPLAZOS) || 60, DIAS), 180);
+// Aun asi es la pantalla mas pesada que se pide: se lee cada tantos minutos,
+// no en cada ciclo (los reemplazos guardados se siguen aplicando siempre)
+const REEMPLAZOS_CADA_MIN = Math.max(Number(process.env.SAD_REEMPLAZOS_CADA_MIN) || 30, INTERVALO_MIN);
 const ZONA = /^[+-]\d{2}:\d{2}$/.test(process.env.SAD_ZONA_UTC || '') ? process.env.SAD_ZONA_UTC : '-06:00';
 
 // Topes para no cargar al SAD: paginas de embarques por ciclo y facturas de
@@ -205,13 +208,25 @@ function cabeceraCookies() {
   return Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
+// Error de tiempo agotado: se reintenta una vez y se explica en espanol
+class SadLento extends Error {}
+
 async function pedir(ruta, { tiempoMs = TIEMPO_LIMITE_MS, ...opciones } = {}) {
-  const res = await fetch(ruta.startsWith('http') ? ruta : BASE + ruta, {
-    ...opciones,
-    redirect: 'manual',
-    signal: AbortSignal.timeout(tiempoMs),
-    headers: { 'User-Agent': 'SistemaGuias/1.0', Cookie: cabeceraCookies(), ...(opciones.headers || {}) },
-  });
+  let res;
+  try {
+    res = await fetch(ruta.startsWith('http') ? ruta : BASE + ruta, {
+      ...opciones,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(tiempoMs),
+      headers: { 'User-Agent': 'SistemaGuias/1.0', Cookie: cabeceraCookies(), ...(opciones.headers || {}) },
+    });
+  } catch (e) {
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+      const pantalla = ruta.replace(/^https?:\/\/[^/]+/, '').split('?')[0];
+      throw new SadLento(`el SAD tardo mas de ${Math.round(tiempoMs / 1000)} s en responder (${pantalla})`);
+    }
+    throw e;
+  }
   guardarCookies(res);
   return res;
 }
@@ -246,9 +261,20 @@ async function iniciarSesion() {
 // Pide una pagina del SAD; si la sesion vencio, vuelve a entrar una vez.
 // tiempoMs: para pantallas pesadas (el Consecutivo de facturas de 60 dias)
 async function pagina(ruta, { tiempoMs } = {}) {
+  let lento = 0;
   for (let intento = 0; intento < 2; intento++) {
     if (!Object.keys(cookies).length) await iniciarSesion();
-    const res = await pedir(ruta, { tiempoMs });
+    let res;
+    try {
+      res = await pedir(ruta, { tiempoMs });
+    } catch (e) {
+      // Un tiempo agotado suele ser un tropiezo del SAD: se intenta una vez mas
+      if (e instanceof SadLento && lento++ === 0) {
+        intento--;
+        continue;
+      }
+      throw e;
+    }
     if (esPantallaDeAcceso(res)) {
       await res.arrayBuffer();
       cookies = {};
@@ -471,11 +497,20 @@ async function guardarEmbarques(filas, { historica = false } = {}) {
   return nuevas;
 }
 
-async function leerEmbarquesRecientes() {
+async function leerEmbarquesRecientes(avisos = []) {
   const limite = hoyMenos(DIAS);
   const filas = [];
   for (let p = 0; p < MAX_PAGINAS; p++) {
-    const html = await pagina(`/route/embarque/search/?regs_offset=${p}&regs_display=50`);
+    let html;
+    try {
+      html = await pagina(`/route/embarque/search/?regs_offset=${p}&regs_display=50`);
+    } catch (e) {
+      // Sin la primera pagina no hay nada que hacer; si falla una de las
+      // siguientes se guarda lo que ya se leyo (lo nuevo sale primero)
+      if (p === 0) throw e;
+      avisos.push(`embarques: se leyeron ${p} paginas, ${e.message}`);
+      break;
+    }
     const pag = leerEmbarques(html);
     if (!pag.length) break;
     filas.push(...pag);
@@ -792,6 +827,8 @@ async function eliminarCreadasPorSadCanceladas() {
 }
 
 let bloqueadoHasta = 0;
+// Cuando se leyo bien por ultima vez el Consecutivo de facturas (ms)
+let reemplazosLeidosEn = 0;
 
 async function sincronizar({ forzar = false } = {}) {
   if (!habilitado) throw new Error('La conexion con el SAD no esta configurada (faltan SAD_USUARIO y SAD_PASSWORD)');
@@ -804,12 +841,27 @@ async function sincronizar({ forzar = false } = {}) {
   estado.enCurso = true;
   estado.ultimoIntento = new Date().toISOString();
   const inicio = Date.now();
+  // Cosas que fallaron sin tumbar el ciclo (se muestran en el panel)
+  const avisos = [];
   try {
-    const filas = await leerEmbarquesRecientes();
+    let filas;
+    try {
+      filas = await leerEmbarquesRecientes(avisos);
+    } catch (e) {
+      throw new Error(`Leyendo embarques: ${e.message}`);
+    }
     const nuevas = await guardarEmbarques(filas);
     // Antes del transito automatico, para que tome los cambios de las viejas
     const revision = await revisarPendientesViejas();
-    const canceladas = await marcarCanceladas();
+    // Si el listado de canceladas no carga, se intenta en el siguiente ciclo:
+    // el detalle de cada factura tambien detecta las cancelaciones
+    let canceladas = 0;
+    try {
+      canceladas = await marcarCanceladas();
+    } catch (e) {
+      avisos.push(`canceladas: ${e.message}`);
+      console.warn('[sad] No se pudo leer el listado de canceladas:', e.message);
+    }
     // Reemplazos (Consecutivo de facturas): se leen y se aplican a las guias
     // ANTES del transito automatico, para que la guia nueva no se cree aparte
     // mientras la anterior sigue activa, y antes de eliminar las creadas por
@@ -819,11 +871,17 @@ async function sincronizar({ forzar = false } = {}) {
     let reemplazosLeidos = null;
     let reemplazosError = null;
     let reemplazadas = 0;
-    try {
-      reemplazosLeidos = await leerReemplazos();
-    } catch (e) {
-      reemplazosError = e.message;
-      console.warn('[sad] No se pudieron leer los reemplazos del Consecutivo de facturas:', e.message);
+    // Es la pantalla mas pesada del SAD: se lee cada REEMPLAZOS_CADA_MIN
+    // minutos (o al pedir la lectura a mano), no cada 5
+    if (forzar || Date.now() - reemplazosLeidosEn >= REEMPLAZOS_CADA_MIN * 60000) {
+      try {
+        reemplazosLeidos = await leerReemplazos();
+        reemplazosLeidosEn = Date.now();
+      } catch (e) {
+        reemplazosError = e.message;
+        avisos.push(`reemplazos: ${e.message}`);
+        console.warn('[sad] No se pudieron leer los reemplazos del Consecutivo de facturas:', e.message);
+      }
     }
     try {
       // Con lo que ya hay guardado, aunque la lectura de hoy haya fallado.
@@ -842,6 +900,7 @@ async function sincronizar({ forzar = false } = {}) {
     try {
       activas = await completarGuiasActivas();
     } catch (e) {
+      avisos.push(`guias activas: ${e.message}`);
       console.warn('[sad] No se pudieron completar los datos de las guias activas:', e.message);
     }
     // Al final: el detalle tambien puede revelar una cancelacion
@@ -851,6 +910,7 @@ async function sincronizar({ forzar = false } = {}) {
       reemplazos: reemplazosLeidos, reemplazadas, reemplazosError,
       activasEncontradas: activas.encontradas, activasReleidas: activas.releidas,
       viejasRevisadas: revision.revisadas, viejasCambiaron: revision.cambiaron, ms: Date.now() - inicio,
+      avisos,
     };
     estado.ultimoExito = new Date().toISOString();
     estado.ultimoError = null;
@@ -859,6 +919,7 @@ async function sincronizar({ forzar = false } = {}) {
       `[sad] ${filas.length} embarques leidos, ${nuevas} nuevos, ${canceladas} cancelados, ` +
         `${enTransito} puestos en transito, ${eliminadas} eliminadas por cancelacion, ${detalles} detalles, ` +
         `${reemplazosLeidos ? `${reemplazosLeidos.leidos} reemplazos (${reemplazosLeidos.nuevos} nuevos)` : 'reemplazos sin leer'}, ` +
+        `${avisos.length ? `avisos: ${avisos.join(' | ')}, ` : ''}` +
         `${reemplazadas} guias reemplazadas, ${activas.encontradas} facturas encontradas por folio, ` +
         `${activas.releidas} detalles releidos, ${resumen.ms} ms`
     );
