@@ -2997,14 +2997,13 @@
   // Por caja: las cajas que salieron ese dia, como chips para elegir una
   function pintarCajasDia(r) {
     const cont = $('repCajasDia');
-    const actual = $('repCaja').value.trim();
-    if (!r.cajas || !r.cajas.length) { cont.hidden = true; cont.innerHTML = ''; return; }
+    const cajas = (r.cajas || []).filter((c) => c.caja !== 'Sin caja');
+    if (!cajas.length) { cont.hidden = true; cont.innerHTML = ''; return; }
     cont.hidden = false;
     const chip = (valor, texto, n, activo) =>
       `<button class="chip" type="button" data-caja="${esc(valor)}" aria-pressed="${activo}">${esc(texto)}` +
       `${n != null ? ` <span class="chip__count">${n}</span>` : ''}</button>`;
-    cont.innerHTML = chip('', 'Todas', null, !actual) + r.cajas
-      .filter((c) => c.caja !== 'Sin caja')
+    cont.innerHTML = cajas
       .map((c) => chip(c.caja.split(' + ')[0], c.caja, c.total, !!r.caja && c.caja.split(' + ').includes(r.caja)))
       .join('');
   }
@@ -3015,8 +3014,7 @@
       prep: 'de',
       fechas: 'dia',
       conCaja: true,
-      chips: [['Hoy', () => [fechaLocalISO()]], ['Ayer', () => [fechaLocalISO(1)]]],
-      explica: 'Todas las guias que iban en esa caja segun la Carta Porte del SAD, por la fecha del embarque. Incluye las facturadas que nadie escaneo todavia. Deja la caja vacia para ver todas las cajas del dia, cada una por separado.',
+      explica: 'Todas las guias que iban en esa caja segun la Carta Porte del SAD, por la fecha del embarque. Incluye las facturadas que nadie escaneo todavia. Deja la caja vacia para ver todas las cajas del dia, cada una por separado; abajo salen las cajas del dia para elegir una con un clic (otro clic la quita).',
       lista: (r) => r.guias,
       vacio: ['Ninguna guia con esa caja ese dia', 'Revisa el numero de la caja o el dia, o deja la caja vacia para ver todas.'],
       cuenta: (n) => `${n} guia${n === 1 ? '' : 's'}`,
@@ -3145,8 +3143,8 @@
     $('repCajaCampo').hidden = !(e.listo && e.cfg.conCaja);
     if (!(e.listo && e.cfg.conCaja)) $('repCajasDia').hidden = true;
     $('repDesdeCampo').hidden = $('repHastaCampo').hidden = conFechas !== 'rango';
-    $('repChips').hidden = !conFechas;
-    if (conFechas) {
+    $('repChips').hidden = !(conFechas && e.cfg.chips);
+    if (conFechas && e.cfg.chips) {
       $('repChips').innerHTML = e.cfg.chips.map(([t], i) => `<button class="chip" type="button" data-i="${i}" aria-pressed="false">${t}</button>`).join('');
       pintarChips();
     }
@@ -3232,7 +3230,8 @@
   $('repCajasDia').addEventListener('click', (ev) => {
     const chip = ev.target.closest('.chip');
     if (!chip) return;
-    $('repCaja').value = chip.dataset.caja;
+    // La caja que ya estaba marcada se quita: vuelven a salir todas
+    $('repCaja').value = chip.getAttribute('aria-pressed') === 'true' ? '' : chip.dataset.caja;
     cargarPrevia();
   });
   $('repChips').addEventListener('click', (ev) => {
