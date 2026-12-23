@@ -480,6 +480,7 @@
                   <option value="bodega">En bodega</option>
                   <option value="salidas">Salidas del dia</option>
                   <option value="estancadas">Estancadas (2 dias o mas sin moverse)</option>
+                  <option value="caja">Por caja y dia</option>
                 </select>
               </label>
               <label class="field" id="repPlazaCampo" hidden>
@@ -495,6 +496,11 @@
                 <span class="field__label">Dia</span>
                 <input class="input" type="date" id="repFecha" />
               </label>
+              <label class="field" id="repCajaCampo" hidden>
+                <span class="field__label">Caja</span>
+                <input class="input" type="text" id="repCaja" autocomplete="off"
+                  placeholder="Ej. 266 o C-266 (vacio = todas)" />
+              </label>
               <label class="field" id="repDesdeCampo" hidden>
                 <span class="field__label">Desde</span>
                 <input class="input" type="date" id="repDesde" />
@@ -505,6 +511,7 @@
               </label>
             </div>
             <div class="reporte-chips" id="repChips" hidden></div>
+            <div class="reporte-chips" id="repCajasDia" hidden></div>
             <p class="nota rep-explica" id="repExplica" hidden></p>
             <div class="reporte-descargas" id="repDescargas" hidden>
               <button class="btn btn--secondary" id="btnRepCsv" type="button">Descargar Excel</button>
@@ -2980,7 +2987,53 @@
     return t + (g.telefono ? `<br><span class="mono t-tertiary">${esc(g.telefono)}</span>` : '');
   }
 
+  // Caja arriba (lo que se busca) y la unidad debajo, sin partir los codigos
+  function celdaCajaRep(g) {
+    if (g.caja === 'Sin caja') return '<span class="nota">sin caja</span>';
+    return `<span class="mono t-primary" style="white-space:nowrap">${esc(g.caja)}</span>` +
+      (g.unidad ? `<br><span class="mono t-tertiary" style="white-space:nowrap">${esc(g.unidad)}</span>` : '');
+  }
+
+  // Por caja: las cajas que salieron ese dia, como chips para elegir una
+  function pintarCajasDia(r) {
+    const cont = $('repCajasDia');
+    const actual = $('repCaja').value.trim();
+    if (!r.cajas || !r.cajas.length) { cont.hidden = true; cont.innerHTML = ''; return; }
+    cont.hidden = false;
+    const chip = (valor, texto, n, activo) =>
+      `<button class="chip" type="button" data-caja="${esc(valor)}" aria-pressed="${activo}">${esc(texto)}` +
+      `${n != null ? ` <span class="chip__count">${n}</span>` : ''}</button>`;
+    cont.innerHTML = chip('', 'Todas', null, !actual) + r.cajas
+      .filter((c) => c.caja !== 'Sin caja')
+      .map((c) => chip(c.caja.split(' + ')[0], c.caja, c.total, !!r.caja && c.caja.split(' + ').includes(r.caja)))
+      .join('');
+  }
+
   const REPORTES_UI = {
+    caja: {
+      preguntaPlaza: '¿De que plaza salieron?',
+      prep: 'de',
+      fechas: 'dia',
+      conCaja: true,
+      chips: [['Hoy', () => [fechaLocalISO()]], ['Ayer', () => [fechaLocalISO(1)]]],
+      explica: 'Todas las guias que iban en esa caja segun la Carta Porte del SAD, por la fecha del embarque. Incluye las facturadas que nadie escaneo todavia. Deja la caja vacia para ver todas las cajas del dia, cada una por separado.',
+      lista: (r) => r.guias,
+      vacio: ['Ninguna guia con esa caja ese dia', 'Revisa el numero de la caja o el dia, o deja la caja vacia para ver todas.'],
+      cuenta: (n) => `${n} guia${n === 1 ? '' : 's'}`,
+      extra: (r) => {
+        if (r.caja) return ` en la caja ${r.caja}`;
+        const n = r.cajas.filter((c) => c.caja !== 'Sin caja').length;
+        return ` en ${n} caja${n === 1 ? '' : 's'}`;
+      },
+      despues: pintarCajasDia,
+      columnas: [['#', 'rep-num'], ['Guia'], ['Caja'], ['Salio de', 'rep-movil-oculta', 'plaza'], ['Cliente / destinatario', 'rep-movil-oculta'], ['Entrega', 'rep-movil-oculta'], ['Salida escaneada'], ['Estatus actual', 'rep-movil-oculta']],
+      fila: (g, i, conPlaza) => [
+        `<span class="mono t-tertiary">${i + 1}</span>`, celdaGuia(g), celdaCajaRep(g), conPlaza ? g.plaza : null,
+        celdaClienteRep(g), celdaEntregaRep(g),
+        g.salida_en ? `<span class="mono t-tertiary">${esc(fmtFecha(g.salida_en))}</span>` : '<span class="rep-dias rep-dias--atencion">Sin escanear</span>',
+        g.estatus_actual ? badge(g.estatus_actual) : '<span class="nota">No esta en el sistema</span>',
+      ],
+    },
     entregadas: {
       preguntaPlaza: '¿En que plaza se entregaron?',
       prep: 'en',
@@ -3068,6 +3121,7 @@
       fecha: $('repFecha').value || fechaLocalISO(),
       desde: $('repDesde').value || fechaLocalISO(),
       hasta: $('repHasta').value || $('repDesde').value || fechaLocalISO(),
+      caja: $('repCaja').value.trim(),
     };
   }
 
@@ -3077,6 +3131,7 @@
     if (e.plaza) q.set('plaza', e.plaza);
     if (e.cfg.fechas === 'dia') q.set('fecha', e.fecha);
     if (e.cfg.fechas === 'rango') { q.set('desde', e.desde); q.set('hasta', e.hasta); }
+    if (e.cfg.conCaja && e.caja) q.set('caja', e.caja);
     return q.toString();
   }
 
@@ -3087,6 +3142,8 @@
     if (e.cfg) $('repPlazaTitulo').textContent = e.cfg.preguntaPlaza;
     const conFechas = e.listo ? e.cfg.fechas : null;
     $('repFechaCampo').hidden = conFechas !== 'dia';
+    $('repCajaCampo').hidden = !(e.listo && e.cfg.conCaja);
+    if (!(e.listo && e.cfg.conCaja)) $('repCajasDia').hidden = true;
     $('repDesdeCampo').hidden = $('repHastaCampo').hidden = conFechas !== 'rango';
     $('repChips').hidden = !conFechas;
     if (conFechas) {
@@ -3142,6 +3199,7 @@
       if (version !== versionReporte) return; // llego una consulta mas nueva
       $('btnRepPdf').disabled = $('btnRepCsv').disabled = r.total === 0;
       const lista = e.cfg.lista(r);
+      if (e.cfg.despues) e.cfg.despues(r);
       if (r.total === 0) {
         $('repResumen').textContent = 'Sin guias';
         $('repTbody').innerHTML = `<tr><td colspan="${cols.length}">${UI.emptyState({ titulo: e.cfg.vacio[0], descripcion: e.cfg.vacio[1] })}</td></tr>`;
@@ -3168,6 +3226,15 @@
   $('repQue').addEventListener('change', () => { $('repPlaza').value = ''; pintarPasos(); cargarPrevia(); });
   $('repPlaza').addEventListener('change', () => { pintarPasos(); cargarPrevia(); });
   ['repFecha', 'repDesde', 'repHasta'].forEach((id) => $(id).addEventListener('change', () => { pintarChips(); cargarPrevia(); }));
+  // La caja se escribe: se consulta cuando se deja de teclear un momento
+  let timerCaja = null;
+  $('repCaja').addEventListener('input', () => { clearTimeout(timerCaja); timerCaja = setTimeout(cargarPrevia, 400); });
+  $('repCajasDia').addEventListener('click', (ev) => {
+    const chip = ev.target.closest('.chip');
+    if (!chip) return;
+    $('repCaja').value = chip.dataset.caja;
+    cargarPrevia();
+  });
   $('repChips').addEventListener('click', (ev) => {
     const chip = ev.target.closest('.chip');
     if (!chip) return;
@@ -3190,6 +3257,14 @@
       return {
         nombre: `entregadas-${rango}${sufijo}.${ext}`,
         aviso: `Entregadas ${e.desde === e.hasta ? `del ${e.desde}` : `del ${e.desde} al ${e.hasta}`}${plazaTxt}.`,
+      };
+    }
+    if (e.tipo === 'caja') {
+      const c = e.caja ? e.caja.toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
+      const caja = c ? (/^\d+$/.test(c) ? 'C' + c : c) : '';
+      return {
+        nombre: `caja-${caja ? caja.toLowerCase() : 'todas'}-${e.fecha}${sufijo}.${ext}`,
+        aviso: `${caja ? `Caja ${caja}` : 'Todas las cajas'} del ${e.fecha}${plazaTxt}.`,
       };
     }
     if (e.tipo === 'estancadas') return { nombre: `estancadas-${fechaLocalISO()}${sufijo}.${ext}`, aviso: `Guias estancadas${plazaTxt}.` };

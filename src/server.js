@@ -466,6 +466,14 @@ const REPORTES = {
     csv: reportes.csvEstancadas,
     nombre: reportes.nombreEstancadas,
   },
+  // Guias de una caja (o de todas, agrupadas) segun la fecha de embarque del
+  // SAD: ?fecha, ?caja (266, C-266...) y ?plaza
+  caja: {
+    datos: (q) => reportes.guiasPorCaja({ fecha: q.fecha, plaza: q.plaza, caja: q.caja }),
+    pdf: reportes.generarPdfCaja,
+    csv: reportes.csvCaja,
+    nombre: reportes.nombreCaja,
+  },
 };
 
 // Reemplazos del "Consecutivo de facturas" del SAD: se pega la tabla en el
@@ -484,7 +492,7 @@ app.post('/api/reemplazos', requireAuth, requireAdmin, async (req, res) => {
   }
 });
 
-app.get('/api/reportes/:tipo(salidas|entregadas|bodega|estancadas).:formato(json|pdf|csv)?', requireAuth, async (req, res) => {
+app.get('/api/reportes/:tipo(salidas|entregadas|bodega|estancadas|caja).:formato(json|pdf|csv)?', requireAuth, async (req, res) => {
   const r = REPORTES[req.params.tipo];
   const formato = req.params.formato || 'json';
   let datos;

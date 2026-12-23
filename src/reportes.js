@@ -186,6 +186,97 @@ async function guiasEnBodega({ plaza } = {}) {
 }
 
 // ---------------------------------------------------------------------------
+//  Guias por caja y dia
+//
+//  "Que guias iban en la caja C-266 el martes". La caja (remolque) y la unidad
+//  salen del SAD, de la Carta Porte de cada factura, asi que la fuente es
+//  facturas_sad y el dia es la fecha del embarque en el SAD. Trae tambien las
+//  guias facturadas que nadie escaneo todavia: justo las que interesa
+//  encontrar. Las facturas canceladas quedan fuera.
+//
+//  Sin caja trae todas las del dia, agrupadas por caja.
+// ---------------------------------------------------------------------------
+
+// "266", "c266" y "C-266" son la misma caja
+function normalizarCaja(caja) {
+  const t = String(caja || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!t) return null;
+  return /^\d+$/.test(t) ? 'C' + t : t;
+}
+
+async function guiasPorCaja({ fecha, plaza, caja } = {}) {
+  const f = normalizarFecha(fecha);
+  const p = normalizarPlaza(plaza);
+  const buscada = normalizarCaja(caja);
+
+  const params = [f];
+  let filtroPlaza = '';
+  if (p) {
+    params.push(p);
+    filtroPlaza = `AND f.plaza_origen = $${params.length}`;
+  }
+
+  const { rows } = await pool.query(
+    `SELECT f.numero_guia, f.plaza_origen AS plaza, f.fecha_embarque::text AS fecha_embarque,
+            f.cliente, f.destinatario, f.tipo_entrega AS entrega_sad, f.telefono, f.embarque,
+            f.unidad, f.remolque, f.remolque2, f.chofer,
+            g.complemento, g.estatus AS estatus_actual,
+            (SELECT MIN(e.creado_en) FROM eventos e
+              WHERE e.numero_guia = f.numero_guia AND e.accion = 'SALIDA' AND NOT e.revertido) AS salida_en
+       FROM facturas_sad f
+       LEFT JOIN guias g ON g.numero_guia = f.numero_guia
+      WHERE f.fecha_embarque = $1::date AND NOT f.cancelada
+        ${filtroPlaza}
+      ORDER BY f.embarque NULLS LAST, f.numero_guia`,
+    params
+  );
+
+  // Cada guia con su(s) caja(s): una full lleva dos remolques
+  const todas = rows.map((r) => {
+    const codigos = [codigoCaja(r.remolque), codigoCaja(r.remolque2)].filter(Boolean);
+    return { ...r, codigos, caja: codigos.length ? codigos.join(' + ') : 'Sin caja' };
+  });
+
+  // Las cajas del dia (antes de filtrar), para elegir una en el panel
+  const cuenta = new Map();
+  for (const g of todas) cuenta.set(g.caja, (cuenta.get(g.caja) || 0) + 1);
+  const orden = (a, b) => (a === 'Sin caja') - (b === 'Sin caja') || a.localeCompare(b, 'es', { numeric: true });
+  const cajas = [...cuenta].sort((a, b) => orden(a[0], b[0])).map(([c, total]) => ({ caja: c, total }));
+
+  const guias = buscada ? todas.filter((g) => g.codigos.some((c) => normalizarCaja(c) === buscada)) : todas;
+
+  // Un grupo por viaje: la misma caja puede ir y volver el mismo dia con otra
+  // unidad y otro chofer, y cada viaje es una hoja distinta al revisarla
+  const grupos = new Map();
+  for (const g of guias) {
+    const clave = [g.caja, g.plaza, g.unidad || '', g.chofer || ''].join('|');
+    if (!grupos.has(clave)) {
+      grupos.set(clave, { caja: g.caja, plaza: g.plaza, unidad: g.unidad, chofer: g.chofer, guias: [] });
+    }
+    grupos.get(clave).guias.push(g);
+  }
+
+  let nombreCajaBuscada = null;
+  if (buscada) {
+    const conCodigo = guias.find((g) => g.codigos.some((c) => normalizarCaja(c) === buscada));
+    nombreCajaBuscada = conCodigo
+      ? conCodigo.codigos.find((c) => normalizarCaja(c) === buscada)
+      : String(caja).trim().toUpperCase();
+  }
+
+  return {
+    fecha: f,
+    plaza: p,
+    caja: nombreCajaBuscada,
+    total: guias.length,
+    porPlaza: contarPorPlaza(guias),
+    cajas,
+    grupos: [...grupos.values()].sort((a, b) => orden(a.caja, b.caja)),
+    guias: guias.map(({ codigos, ...g }) => g),
+  };
+}
+
+// ---------------------------------------------------------------------------
 //  Guias estancadas
 //
 //  Las mismas que cuenta el aviso ambar de la barra del panel: las que no
@@ -314,6 +405,16 @@ const COL_ESTANCADAS = [
   { titulo: 'DÍAS', ancho: 34 },
   { titulo: 'UNIDAD / CHOFER', ancho: 88 },
   { titulo: 'REEMPLAZO', ancho: ANCHO - 30 - 68 - 104 - 70 - 57 - 34 - 88 },
+];
+// Por caja: una seccion por caja; SALIDA es cuando se escaneo la salida (o
+// "sin escanear"), que es lo que se busca al revisar una caja
+const COL_CAJA = [
+  COL_NUM,
+  { titulo: 'GUIA', ancho: 88 },
+  { titulo: 'CLIENTE / DESTINATARIO', ancho: 160 },
+  { titulo: 'ENTREGA', ancho: 72 },
+  { titulo: 'SALIDA', ancho: 70 },
+  { titulo: 'ESTATUS', ancho: ANCHO - 30 - 88 - 160 - 72 - 70 },
 ];
 const ALTO_FILA = 19;
 const ALTO_FILA_ANOTAR = 28;
@@ -457,6 +558,11 @@ function celdaEntrega(f) {
     : { texto: 'sin dato', gris: true, chica: true };
 }
 
+function nombreCaja({ fecha, plaza, caja }, ext) {
+  const c = caja ? normalizarCaja(caja).toLowerCase() : 'todas';
+  return `caja-${c}-${fecha}${sufijoPlaza(plaza)}.${ext}`;
+}
+
 function guiaConComplemento(f) {
   return f.complemento ? `${f.numero_guia}  (comp. ${f.complemento})` : f.numero_guia;
 }
@@ -498,6 +604,42 @@ function generarPdfSalidas(datos, generadoPor, stream) {
       celdaUnidad(f),
       { texto: fmtHora.format(new Date(f.creado_en)).slice(0, 5) },
       operadorCelda(f.operador),
+    ],
+  });
+}
+
+function generarPdfCaja(datos, generadoPor, stream) {
+  const { fecha, plaza, caja, total, porPlaza, grupos } = datos;
+  const deDonde = plaza ? ` de ${NOMBRES_PLAZA[plaza]}` : '';
+  const nCajas = new Set(grupos.map((g) => g.caja).filter((c) => c !== 'Sin caja')).size;
+  return generarPdf(stream, generadoPor, {
+    titulo: caja ? `GUIAS DE LA CAJA ${caja}` : 'GUIAS POR CAJA',
+    subtitulo: 'Segun la Carta Porte del SAD · Fletes Tauro',
+    fecha: fechaLarga(fecha),
+    alcance: (caja ? `Caja ${caja}` : `${nCajas} caja${nCajas === 1 ? '' : 's'}`) +
+      (plaza ? ` · solo embarques${deDonde}` : ' · Monterrey y Ciudad de Mexico'),
+    total: `Total de guias: ${total}`,
+    desglose: plaza ? null : totalesPorPlaza(porPlaza, true),
+    vacio: caja
+      ? `La caja ${caja} no lleva ninguna guia${deDonde} con embarque de ese dia.`
+      : `No hay guias${deDonde} con embarque de ese dia.`,
+    columnas: COL_CAJA,
+    altoFila: ALTO_FILA_DOBLE,
+    secciones: grupos.map((g) => ({
+      titulo: [g.caja === 'Sin caja' ? 'SIN CAJA EN EL SAD' : `CAJA ${g.caja}`, g.unidad,
+        g.chofer && g.chofer.split(/\s+/).slice(0, 3).join(' '), `SALE DE ${g.plaza}`].filter(Boolean).join('  ·  '),
+      filas: g.guias,
+    })),
+    celdas: (f) => [
+      { texto: guiaConComplemento(f), negrita: true },
+      celdaCliente(f),
+      celdaEntrega(f),
+      f.salida_en
+        ? { texto: fmtFechaCorta.format(new Date(f.salida_en)), chica: true }
+        : { texto: 'sin escanear', chica: true, color: AMBAR },
+      f.estatus_actual
+        ? { texto: textoEstatus(f.estatus_actual), chica: true }
+        : { texto: 'no esta en el sistema', chica: true, gris: true },
     ],
   });
 }
@@ -832,9 +974,22 @@ function csvEstancadas({ guias }) {
   );
 }
 
+function csvCaja({ guias }) {
+  return aCsv(
+    ['Guia', 'Complemento', 'Plaza', 'Fecha de embarque', 'Caja(s)', 'Salida escaneada (fecha)', 'Salida escaneada (hora)', 'Estatus actual', ...ENC_SAD],
+    guias.map((f) => {
+      const d = f.salida_en ? new Date(f.salida_en) : null;
+      return [f.numero_guia, f.complemento, f.plaza, f.fecha_embarque, f.caja,
+        d ? fmtFechaCsv.format(d) : '', d ? fmtHoraCsv.format(d) : '',
+        f.estatus_actual ? textoEstatus(f.estatus_actual) : 'No esta en el sistema', ...datosSad(f)];
+    })
+  );
+}
+
 module.exports = {
   salidasDelDia, generarPdfSalidas, csvSalidas, nombreSalidas,
   entregasEnRango, generarPdfEntregadas, csvEntregadas, nombreEntregadas,
   guiasEnBodega, generarPdfBodega, csvBodega, nombreBodega,
   guiasEstancadas, generarPdfEstancadas, csvEstancadas, nombreEstancadas,
+  guiasPorCaja, generarPdfCaja, csvCaja, nombreCaja,
 };
